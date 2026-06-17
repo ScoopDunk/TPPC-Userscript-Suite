@@ -1,0 +1,3683 @@
+// ==UserScript==
+// @name         TPPC • All-in-One (Combined Suite — 15 modules)
+// @namespace    tppc.combined.suite
+// @version      3.0.0
+// @description  Combined pack (15 modules): Sell sort + checkbox highlight, Quick Trainer Battle, Items group/search/sort, Login Favorites, Trade Favorites (drag), Trade search + inline confirm, Trade Interest sort/select, Profile search + rarity buttons, Rarity quick search, Return-to-Map, PTNL HP overlay, Battle $ + TP badge, Team Presets (localStorage), Roster Item+Move favorites. Each original script kept intact and routed by page.
+// @author       Combined from DogBones41 + others
+// @match        https://www.tppcrpg.net/*
+// @match        http://www.tppcrpg.net/*
+// @match        https://tppcrpg.net/*
+// @match        http://tppcrpg.net/*
+// @run-at       document-idle
+// @grant        GM.getValue
+// ==/UserScript==
+
+// NOTE on @grant: GM.getValue is used by ONE module (Team Presets) and ONLY
+// for a one-time import of presets from old GM storage into localStorage.
+// After that first run it is never used again — every module uses localStorage.
+// If you've already migrated, you can switch this to '@grant none' and delete
+// modulePresets()'s migrateFromGM() with no other change.
+
+(function () {
+  'use strict';
+
+  const PATH = location.pathname;
+  const onPath = (re) => re.test(PATH);
+
+  /* =====================================================================
+   * MODULE: Return to Map (Team Territory Interruption)  — ALL PAGES
+   * ===================================================================== */
+  function moduleReturnToMap() {
+    const KEY_LAST_MAP_ID = 'tppc:lastMapId';
+    const BTN_ID = 'tppc-return-to-map-btn';
+
+    const clampMapId = (n) => {
+      const x = parseInt(n, 10);
+      if (!Number.isFinite(x)) return 1;
+      return Math.max(1, Math.min(15, x));
+    };
+
+    const onMapPage = /\/map\.php$/i.test(location.pathname);
+    if (onMapPage) {
+      const qs = new URLSearchParams(location.search);
+      const v = qs.get('Map') || qs.get('map');
+      if (v) localStorage.setItem(KEY_LAST_MAP_ID, String(clampMapId(v)));
+    }
+
+    const getTargetMapId = () => {
+      try {
+        if (document.referrer) {
+          const u = new URL(document.referrer);
+          if (/\/map\.php$/i.test(u.pathname)) {
+            const vv = u.searchParams.get('Map') || u.searchParams.get('map');
+            if (vv) return clampMapId(vv);
+          }
+        }
+      } catch (_) {}
+      const saved = localStorage.getItem(KEY_LAST_MAP_ID);
+      if (saved) return clampMapId(saved);
+      return 1;
+    };
+
+    const isTeamTerritoryInterruption = (root = document) => {
+      const inner = root.querySelector('#inner');
+      if (!inner) return false;
+      const h2 = inner.querySelector('h2');
+      if (!h2 || h2.textContent.trim() !== "You Don't Belong Here!") return false;
+      const aTags = inner.querySelectorAll('a[href*="battle.php?Battle=Team"]');
+      const hasTeamTerritory = Array.from(aTags).some(a => {
+        const href = (a.getAttribute('href') || '').replace(/^\//, '');
+        return /battle\.php\?Battle=Team\d+Territory(?:$|&)/.test(href);
+      });
+      return hasTeamTerritory;
+    };
+
+    const insertReturnLink = () => {
+      if (document.getElementById(BTN_ID)) return;
+      const inner = document.querySelector('#inner');
+      if (!inner) return;
+      const letsBattleP = Array.from(inner.querySelectorAll('p.center')).find(p =>
+        p.querySelector('a[href*="battle.php?Battle=Team"]')
+      );
+      const targetMap = getTargetMapId();
+      const linkHref = `${location.origin}/map.php?Map=${targetMap}`;
+      const p = document.createElement('p');
+      p.className = 'center';
+      const a = document.createElement('a');
+      a.id = BTN_ID;
+      a.textContent = 'Return to map';
+      a.href = linkHref;
+      p.appendChild(a);
+      if (letsBattleP && letsBattleP.parentNode) {
+        letsBattleP.parentNode.insertBefore(p, letsBattleP.nextSibling);
+      } else {
+        inner.appendChild(p);
+      }
+    };
+
+    const tryInsert = () => {
+      if (isTeamTerritoryInterruption(document)) {
+        insertReturnLink();
+        return true;
+      }
+      return false;
+    };
+
+    if (!tryInsert()) {
+      const obs = new MutationObserver(() => {
+        if (tryInsert()) obs.disconnect();
+      });
+      if (document.body) {
+        obs.observe(document.body, { childList: true, subtree: true });
+      }
+    }
+  }
+
+  /* =====================================================================
+   * MODULE: PTNL Overlay on HP Bar (Black % Only)  — ALL PAGES
+   * ===================================================================== */
+  function modulePtnlOverlay() {
+    const STYLE_ID    = 'tppc-ptnl-overlay-style';
+    const OVERLAY_CLS = 'tppc-ptnl-overlay';
+    const WRAP_CLS    = 'tppc-ptnl-wrap';
+    const SEEN        = new WeakSet();
+
+    function injectCSS() {
+      if (document.getElementById(STYLE_ID)) return;
+      const style = document.createElement('style');
+      style.id = STYLE_ID;
+      style.textContent = `
+        li.hpSide.${WRAP_CLS} { position: relative !important; }
+        .${OVERLAY_CLS} {
+          position: absolute; inset: 0;
+          display: flex; align-items: center; justify-content: center;
+          pointer-events: none; user-select: none;
+          font: 800 11px/1 system-ui, -apple-system, Segoe UI, Arial, sans-serif;
+          color: #000;
+          white-space: nowrap;
+          z-index: 2;
+        }
+      `;
+      document.documentElement.appendChild(style);
+    }
+
+    function clampPct(n) {
+      n = parseInt(n, 10);
+      return isNaN(n) ? null : Math.max(0, Math.min(100, n));
+    }
+    function parsePct(str) {
+      if (!str) return null;
+      const m = String(str).match(/(\d+)\s*%/);
+      return m ? clampPct(m[1]) : null;
+    }
+    function readPctFrom(img) {
+      return (
+        parsePct(img.getAttribute('title')) ||
+        parsePct(img.getAttribute('alt')) ||
+        parsePct(img.getAttribute('style'))
+      );
+    }
+    function throttle(fn, ms) {
+      let t = 0, id = 0;
+      return (...args) => {
+        const now = Date.now();
+        if (now - t >= ms) {
+          t = now; fn(...args);
+        } else {
+          clearTimeout(id);
+          id = setTimeout(() => { t = Date.now(); fn(...args); }, ms - (now - t));
+        }
+      };
+    }
+    function ensureOverlay(container) {
+      container.classList.add(WRAP_CLS);
+      let ov = container.querySelector(`.${OVERLAY_CLS}`);
+      if (!ov) {
+        ov = document.createElement('div');
+        ov.className = OVERLAY_CLS;
+        ov.textContent = '…%';
+        container.appendChild(ov);
+      }
+      return ov;
+    }
+    function setupFor(container) {
+      if (SEEN.has(container)) return;
+      SEEN.add(container);
+      const img = container.querySelector('img[title], img[alt], img[style*="%"]');
+      if (!img) return;
+      const overlay = ensureOverlay(container);
+      const apply = throttle(() => {
+        const pct = readPctFrom(img);
+        overlay.textContent = pct == null ? '…%' : `${pct}%`;
+      }, 120);
+      apply();
+      const mo = new MutationObserver(apply);
+      mo.observe(img, { attributes: true, attributeFilter: ['title', 'alt', 'style'] });
+      document.addEventListener('visibilitychange', apply, { passive: true });
+    }
+    function scanAll() {
+      document.querySelectorAll('li.hpSide').forEach(setupFor);
+    }
+
+    injectCSS();
+    scanAll();
+    const rootMO = new MutationObserver(scanAll);
+    rootMO.observe(document.documentElement, { childList: true, subtree: true });
+  }
+
+  /* =====================================================================
+   * MODULE: Battle Badge — $ + TP (under Pokémon start)  — battle.php
+   * ===================================================================== */
+  function moduleBattleBadge() {
+    const STATS_URL = "/stats.php";
+    const BADGE_ID = "tppc-battle-perm-badge";
+    const KEY_MONEY = "tppc_money_value";
+    const KEY_TP = "tppc_team_points_value";
+    const KEY_FETCHED_AT = "tppc_stats_fetched_at";
+    const KEY_POS = "tppc_badge_pos:";
+    const KEY_SCALE = "tppc_badge_scale";
+    const KEY_SHOW_MONEY = "tppc_badge_show_money";
+    const KEY_SHOW_TP = "tppc_badge_show_tp";
+
+    const FETCH_INTERVAL_MS = 60000;
+    const MIN_SCALE = 0.6;
+    const MAX_SCALE = 5;
+
+    const params = new URLSearchParams(location.search);
+    if (!/\/battle\.php$/i.test(location.pathname) || params.get("Battle") !== "Trainer") return;
+
+    let cachedMoney = getLS(KEY_MONEY) ?? "…";
+    let cachedTP = getLS(KEY_TP) ?? "…";
+
+    let showMoney = getLS(KEY_SHOW_MONEY) !== "0";
+    let showTP = getLS(KEY_SHOW_TP) !== "0";
+
+    start();
+
+    async function start() {
+      await waitForBody();
+      const host = ensureBadgeHost();
+      updateBadgeText(cachedMoney, cachedTP);
+
+      window.addEventListener("resize", () => clampIntoView(host));
+
+      const saved = getPos();
+      if (!saved) {
+        positionUnderTrainerBox(host).finally(() => {
+          host.style.visibility = "visible";
+        });
+      } else {
+        setHostEdges(host, saved);
+        host.style.visibility = "visible";
+      }
+
+      maybeFetch();
+      setInterval(maybeFetch, FETCH_INTERVAL_MS);
+    }
+
+    async function maybeFetch() {
+      const last = parseInt(getLS(KEY_FETCHED_AT) || "0", 10) || 0;
+      if (Date.now() - last < FETCH_INTERVAL_MS) return;
+      try {
+        const { money, tp } = await fetchStatsOnce();
+        if (money) { cachedMoney = money; setLS(KEY_MONEY, money); }
+        if (tp) { cachedTP = tp; setLS(KEY_TP, tp); }
+        setLS(KEY_FETCHED_AT, String(Date.now()));
+        updateBadgeText(cachedMoney, cachedTP);
+      } catch {
+        if (cachedMoney === "…") cachedMoney = "—";
+        if (cachedTP === "…") cachedTP = "—";
+        updateBadgeText(cachedMoney, cachedTP);
+      }
+    }
+
+    function ensureBadgeHost() {
+      let host = document.getElementById(BADGE_ID);
+      if (host) return host;
+
+      host = document.createElement("div");
+      host.id = BADGE_ID;
+      host.style.position = "fixed";
+      host.style.zIndex = "2147483647";
+      host.style.left = "10px";
+      host.style.top = "10px";
+      host.style.right = "auto";
+      host.style.bottom = "auto";
+      host.style.pointerEvents = "none";
+      host.style.visibility = "hidden";
+      document.body.appendChild(host);
+
+      const root = host.attachShadow({ mode: "open" });
+      root.innerHTML = `
+        <style>
+        :host { all: initial; }
+        .wrap {
+          --scale: 1;
+          position: relative;
+          display: inline-block;
+          white-space: nowrap;
+          pointer-events: auto;
+          user-select: none;
+          cursor: grab;
+          font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+          font-size: calc(12px * var(--scale));
+          line-height: 1.15;
+          color: #fff;
+          background: rgba(0,0,0,0.80);
+          border-radius: 0.85em;
+          box-shadow: 0 2px 8px rgba(0,0,0,.25);
+          padding: 0.5em 1.25em 0.6em 0.85em;
+        }
+        .wrap.grabbing { cursor: grabbing; }
+        .seg .lbl { font-weight: 700; margin-right: 0.3em; cursor: pointer; }
+        .seg .val { font-weight: 700; }
+        .seg.off .val { display: none; }
+        .seg.off .lbl { opacity: .4; margin-right: 0; }
+        .dot { opacity: .55; margin: 0 0.15em; }
+        #resize {
+          position: absolute;
+          right: 0.12em; bottom: 0.06em;
+          width: 1.1em; height: 1.1em;
+          cursor: nwse-resize;
+          pointer-events: auto;
+        }
+        #resize::after {
+          content: "";
+          position: absolute;
+          right: 0.22em; bottom: 0.22em;
+          width: 0.45em; height: 0.45em;
+          border-right: 2px solid rgba(255,255,255,.75);
+          border-bottom: 2px solid rgba(255,255,255,.75);
+        }
+        </style>
+        <div class="wrap" id="wrap">
+          <span class="seg" id="moneySeg"><span class="lbl" id="moneyToggle" title="Show/hide Money">$</span><span class="val" id="money"></span></span>
+          <span class="dot">·</span>
+          <span class="seg" id="tpSeg"><span class="lbl" id="tpToggle" title="Show/hide Team Points">TP</span><span class="val" id="tp"></span></span>
+          <span id="resize" title="Drag to resize · double-click badge to reset size"></span>
+        </div>
+      `;
+
+      const wrap = root.getElementById("wrap");
+      const resizeEl = root.getElementById("resize");
+      const moneySeg = root.getElementById("moneySeg");
+      const tpSeg = root.getElementById("tpSeg");
+      const moneyToggle = root.getElementById("moneyToggle");
+      const tpToggle = root.getElementById("tpToggle");
+
+      function applyVis() {
+        moneySeg.classList.toggle("off", !showMoney);
+        tpSeg.classList.toggle("off", !showTP);
+      }
+      applyVis();
+
+      function wireToggle(el, getVal, setVal) {
+        el.addEventListener("mousedown", (e) => e.stopPropagation());
+        el.addEventListener("dblclick", (e) => e.stopPropagation());
+        el.addEventListener("click", (e) => {
+          e.stopPropagation();
+          e.preventDefault();
+          setVal(!getVal());
+          applyVis();
+          clampIntoView(host);
+        });
+      }
+      wireToggle(moneyToggle, () => showMoney, (v) => { showMoney = v; setLS(KEY_SHOW_MONEY, v ? "1" : "0"); });
+      wireToggle(tpToggle, () => showTP, (v) => { showTP = v; setLS(KEY_SHOW_TP, v ? "1" : "0"); });
+
+      let scale = loadScale();
+      setScale(scale);
+      function setScale(s) {
+        scale = clamp(MIN_SCALE, s, MAX_SCALE);
+        wrap.style.setProperty("--scale", String(scale));
+      }
+
+      let drag = null;
+      wrap.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        wrap.classList.add("grabbing");
+        const r = host.getBoundingClientRect();
+        drag = { startX: e.clientX, startY: e.clientY, left: r.left, top: r.top };
+        e.preventDefault();
+      });
+
+      let rez = null;
+      resizeEl.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        e.stopPropagation();
+        e.preventDefault();
+        const r = host.getBoundingClientRect();
+        const ax = r.left, ay = r.top;
+        const startDist = Math.max(8, Math.hypot(e.clientX - ax, e.clientY - ay));
+        rez = { ax, ay, startDist, startScale: scale };
+      });
+
+      window.addEventListener("mousemove", (e) => {
+        if (drag) {
+          const dx = e.clientX - drag.startX;
+          const dy = e.clientY - drag.startY;
+          const newLeft = clamp(6, drag.left + dx, window.innerWidth - host.offsetWidth - 6);
+          const newTop = clamp(6, drag.top + dy, window.innerHeight - host.offsetHeight - 6);
+          setHostXY(host, newLeft, newTop);
+        } else if (rez) {
+          const dist = Math.hypot(e.clientX - rez.ax, e.clientY - rez.ay);
+          setScale(rez.startScale * (dist / rez.startDist));
+          setHostXY(host, rez.ax, rez.ay);
+        }
+      });
+
+      window.addEventListener("mouseup", () => {
+        if (drag) {
+          wrap.classList.remove("grabbing");
+          drag = null;
+          savePos(host);
+        }
+        if (rez) {
+          rez = null;
+          saveScale(scale);
+          clampIntoView(host);
+        }
+      });
+
+      wrap.addEventListener("dblclick", (e) => {
+        e.preventDefault();
+        setScale(1);
+        saveScale(1);
+        clampIntoView(host);
+      });
+
+      host._update = (m, t) => {
+        const mEl = root.getElementById("money");
+        const tEl = root.getElementById("tp");
+        if (mEl) mEl.textContent = m || "…";
+        if (tEl) tEl.textContent = t || "…";
+      };
+
+      return host;
+    }
+
+    function updateBadgeText(money, tp) {
+      const host = document.getElementById(BADGE_ID);
+      if (host && host._update) host._update(money, tp);
+    }
+
+    async function positionUnderTrainerBox(host) {
+      const box = await waitFor(() => document.querySelector("#Trainer1_Active"), 120, 12000).catch(() => null);
+      if (!box) return;
+      const r = box.getBoundingClientRect();
+      let left = Math.round(r.left);
+      let top = Math.round(r.bottom + 8);
+      left = clamp(6, left, window.innerWidth - host.offsetWidth - 6);
+      top = clamp(6, top, window.innerHeight - host.offsetHeight - 6);
+      setHostXY(host, left, top);
+    }
+
+    async function fetchStatsOnce() {
+      const res = await fetch(STATS_URL, { credentials: "include", cache: "no-store" });
+      if (!res.ok) throw new Error("fetch failed");
+      const html = await res.text();
+      const doc = new DOMParser().parseFromString(html, "text/html");
+
+      let money = null;
+      const moneyLabel = Array.from(doc.querySelectorAll("td.b")).find(td => td.textContent.trim() === "Money");
+      if (moneyLabel) {
+        const r = moneyLabel.closest("tr")?.querySelector("td.r");
+        const m = r?.textContent.match(/\$?([\d,]+)/);
+        if (m) money = fmt(m[1]);
+      }
+      if (!money) {
+        const best$ = Array.from(doc.querySelectorAll("td.r"))
+          .map(td => (td.textContent.match(/\$?([\d,]+)/) || [])[1])
+          .filter(Boolean)
+          .map(s => ({ s: fmt(s), n: toNum(s) }))
+          .sort((a, b) => b.n - a.n)[0];
+        money = best$?.s || null;
+      }
+
+      let tp = null;
+      const tpLabel = Array.from(doc.querySelectorAll("td.b")).find(td => td.textContent.trim() === "Team Points");
+      if (tpLabel) {
+        const r = tpLabel.closest("tr")?.querySelector("td.r");
+        const m = r?.textContent.match(/([\d,]+)/);
+        if (m) tp = fmt(m[1]);
+      }
+      if (!tp) {
+        const bestNum = Array.from(doc.querySelectorAll("td.r"))
+          .map(td => (td.textContent.match(/([\d,]+)/) || [])[1])
+          .filter(Boolean)
+          .map(s => ({ s: fmt(s), n: toNum(s) }))
+          .sort((a, b) => b.n - a.n)[0];
+        if (bestNum && bestNum.s !== money) tp = bestNum.s;
+      }
+
+      return { money, tp };
+    }
+
+    function setHostXY(host, left, top) {
+      host.style.left = left + "px";
+      host.style.top = top + "px";
+      host.style.right = "auto";
+      host.style.bottom = "auto";
+    }
+    function setHostEdges(host, edges) {
+      const { left, top, right, bottom } = edges;
+      if (typeof left === "number" && typeof top === "number") {
+        setHostXY(host, left, top);
+      } else {
+        host.style.left = "auto";
+        host.style.top = "auto";
+        host.style.right = typeof right === "number" ? right + "px" : "10px";
+        host.style.bottom = typeof bottom === "number" ? bottom + "px" : "10px";
+      }
+    }
+    function clampIntoView(host) {
+      if (!host) return;
+      const r = host.getBoundingClientRect();
+      const left = clamp(6, r.left, Math.max(6, window.innerWidth - host.offsetWidth - 6));
+      const top = clamp(6, r.top, Math.max(6, window.innerHeight - host.offsetHeight - 6));
+      setHostXY(host, left, top);
+      savePos(host);
+    }
+    function savePos(host) {
+      const r = host.getBoundingClientRect();
+      const left = r.left;
+      const top = r.top;
+      const right = window.innerWidth - r.right;
+      const bottom = window.innerHeight - r.bottom;
+      try { localStorage.setItem(KEY_POS + location.pathname, JSON.stringify({ left, top, right, bottom })); } catch {}
+    }
+    function getPos() {
+      try {
+        const raw = localStorage.getItem(KEY_POS + location.pathname);
+        return raw ? JSON.parse(raw) : null;
+      } catch { return null; }
+    }
+    function loadScale() {
+      const v = parseFloat(getLS(KEY_SCALE));
+      return (v && v > 0) ? clamp(MIN_SCALE, v, MAX_SCALE) : 1;
+    }
+    function saveScale(s) { setLS(KEY_SCALE, String(s)); }
+
+    function waitForBody() {
+      return new Promise((resolve) => {
+        if (document.body) return resolve();
+        const obs = new MutationObserver(() => {
+          if (document.body) { obs.disconnect(); resolve(); }
+        });
+        obs.observe(document.documentElement, { childList: true, subtree: true });
+      });
+    }
+    function waitFor(fn, interval = 100, timeout = 10000) {
+      return new Promise((resolve, reject) => {
+        const t0 = performance.now();
+        const timer = setInterval(() => {
+          const val = fn();
+          if (val) { clearInterval(timer); resolve(val); }
+          else if (performance.now() - t0 > timeout) { clearInterval(timer); reject(new Error("timeout")); }
+        }, interval);
+      });
+    }
+    function clamp(min, v, max) { return Math.max(min, Math.min(max, v)); }
+    function getLS(k) { try { return localStorage.getItem(k) || null; } catch { return null; } }
+    function setLS(k, v) { try { localStorage.setItem(k, v); } catch {} }
+    function toNum(s) { return parseInt(String(s).replace(/[^\d]/g, ""), 10) || 0; }
+    function fmt(s) { const d = String(s).replace(/[^\d]/g, ""); return d.replace(/\B(?=(\d{3})+(?!\d))/g, ","); }
+  }
+
+  /* =====================================================================
+   * MODULE: Sell — Sort + Quick Select (Checkboxes)  — sell.php
+   * ===================================================================== */
+  function moduleSellSort() {
+    const wait = setInterval(() => {
+      const cb = document.querySelector('input[type="checkbox"][name="Sell[]"]');
+      if (cb) {
+        clearInterval(wait);
+        init();
+      }
+    }, 200);
+
+    function init() {
+      const table = findMainTable();
+      if (!table) return;
+      const cols = detectColumns(table);
+      const controls = buildControls(table, cols);
+      table.parentNode.insertBefore(controls, table);
+      sortByColumn(table, cols.levelIndex, 'desc', 'num');
+    }
+
+    function findMainTable() {
+      let best = { el: null, count: 0 };
+      document.querySelectorAll('table').forEach(t => {
+        const c = t.querySelectorAll('input[type="checkbox"][name="Sell[]"]').length;
+        if (c > best.count) best = { el: t, count: c };
+      });
+      return best.el;
+    }
+
+    function getDataRows(table) {
+      const scope = table.tBodies.length ? table.tBodies[0] : table;
+      return Array.from(scope.querySelectorAll('tr')).filter(tr => {
+        const tds = tr.querySelectorAll('td').length;
+        const hasCB = tr.querySelector('input[type="checkbox"][name="Sell[]"]');
+        return tds > 0 && hasCB;
+      });
+    }
+
+    function detectColumns(table) {
+      const rows = getDataRows(table);
+      const lookAt = rows.slice(0, 60);
+      const maxCols = lookAt.reduce((m, r) => Math.max(m, r.cells.length), 0);
+
+      const cbCols = new Set();
+      for (let r of lookAt) {
+        for (let i = 0; i < r.cells.length; i++) {
+          if (r.cells[i].querySelector('input[type="checkbox"][name="Sell[]"]')) cbCols.add(i);
+        }
+      }
+
+      const stats = Array.from({ length: maxCols }, () => ({
+        numericHits: 0, numericSum: 0, alphaChars: 0, anchors: 0, samples: 0,
+      }));
+
+      const numFrom = s => {
+        const m = (s || '').replace(/[, ]+/g, '').match(/-?\d+/);
+        return m ? parseInt(m[0], 10) : NaN;
+      };
+
+      lookAt.forEach(r => {
+        for (let i = 0; i < r.cells.length; i++) {
+          const cell = r.cells[i];
+          const text = cell.textContent.trim();
+          stats[i].samples++;
+          const n = numFrom(text);
+          if (!isNaN(n)) {
+            stats[i].numericHits++;
+            stats[i].numericSum += Math.abs(n);
+          }
+          const letters = (text.match(/[A-Za-z]/g) || []).length;
+          stats[i].alphaChars += letters;
+          if (cell.querySelector('a')) stats[i].anchors++;
+        }
+      });
+
+      const candidates = [...Array(maxCols).keys()].filter(i => !cbCols.has(i));
+
+      let levelIndex = -1;
+      let bestScore = -Infinity;
+      for (const i of candidates) {
+        const s = stats[i];
+        const numericRatio = s.samples ? s.numericHits / s.samples : 0;
+        const score = numericRatio * 1000 + s.numericSum / 1000 - s.alphaChars;
+        if (score > bestScore) { bestScore = score; levelIndex = i; }
+      }
+
+      let nameIndex = -1;
+      bestScore = -Infinity;
+      for (const i of candidates) {
+        if (i === levelIndex) continue;
+        const s = stats[i];
+        const score = s.alphaChars + s.anchors * 200;
+        if (score > bestScore) { bestScore = score; nameIndex = i; }
+      }
+
+      return { levelIndex, nameIndex, cbCols: [...cbCols] };
+    }
+
+    function buildControls(table, cols) {
+      const bar = document.createElement('div');
+      bar.style.margin = '10px 0';
+      bar.style.display = 'flex';
+      bar.style.flexWrap = 'wrap';
+      bar.style.gap = '8px';
+      bar.style.fontSize = '12px';
+
+      const btn = (label, handler) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        b.style.padding = '3px 8px';
+        b.style.cursor = 'pointer';
+        b.addEventListener('click', handler);
+        return b;
+      };
+
+      let levelAsc = true;
+      let nameAsc = true;
+
+      bar.appendChild(btn('Sort by Level ▲/▼', () => {
+        sortByColumn(table, cols.levelIndex, levelAsc ? 'asc' : 'desc', 'num');
+        levelAsc = !levelAsc;
+      }));
+
+      bar.appendChild(btn('Sort by Name ▲/▼', () => {
+        sortByColumn(table, cols.nameIndex, nameAsc ? 'asc' : 'desc', 'text');
+        nameAsc = !nameAsc;
+      }));
+
+      bar.appendChild(btn('Select All', () => bulkSelect(table, true)));
+      bar.appendChild(btn('Deselect All', () => bulkSelect(table, false)));
+
+      return bar;
+    }
+
+    function sortByColumn(table, colIndex, order, type) {
+      if (colIndex == null || colIndex < 0) return;
+      const scope = table.tBodies.length ? table.tBodies[0] : table;
+      const rows = getDataRows(table);
+
+      const decorated = rows.map((r, i) => {
+        let val = '';
+        if (r.cells[colIndex]) val = r.cells[colIndex].textContent.trim();
+        if (type === 'num') {
+          const n = parseInt((val || '').replace(/[^\d-]+/g, ''), 10);
+          val = isNaN(n) ? -Infinity : n;
+        } else {
+          val = (val || '').toLowerCase();
+        }
+        return { r, i, val };
+      });
+
+      const sign = order === 'asc' ? 1 : -1;
+      decorated.sort((a, b) => {
+        if (a.val < b.val) return -1 * sign;
+        if (a.val > b.val) return 1 * sign;
+        return a.i - b.i;
+      });
+
+      decorated.forEach(d => scope.appendChild(d.r));
+    }
+
+    function bulkSelect(table, check) {
+      getDataRows(table).forEach(row => {
+        const cb = row.querySelector('input[type="checkbox"][name="Sell[]"]');
+        if (cb) cb.checked = check;
+      });
+    }
+  }
+
+  /* =====================================================================
+   * MODULE: Checkbox enhancer (row highlight)  — sell.php
+   * ===================================================================== */
+  function moduleCheckboxEnhancer() {
+    const sellPokes = document.getElementById("sellPokes");
+    if (sellPokes) {
+      sellPokes.addEventListener("click", function (e) {
+        if (e.target.type === "checkbox") {
+          const target = e.target;
+          const tr = target.parentElement.parentElement;
+          if (target.checked) tr.style = "background: #ccccff;";
+          else tr.style = "";
+        }
+      });
+    }
+
+    const allPoke = document.getElementById("allPoke");
+    if (allPoke) {
+      allPoke.addEventListener("click", function (e) {
+        if (e.target.type === "checkbox") {
+          const target = e.target;
+          const tr = target.parentElement.parentElement;
+          if (target.checked) tr.style = "background: #ccccff;";
+          else tr.style = "";
+        }
+      });
+    }
+  }
+
+  /* =====================================================================
+   * MODULE: Stats — Quick Trainer Battle  — stats.php
+   * ===================================================================== */
+  function moduleQuickBattle() {
+    const STORAGE_KEY = 'tppc_qtb_last_trainer_id';
+
+    function buildWidget() {
+      const card = document.createElement('div');
+      card.id = 'tppc-qtb-compact';
+      Object.assign(card.style, {
+        boxSizing: 'border-box',
+        padding: '8px 10px',
+        border: '1px solid #ddd',
+        borderRadius: '8px',
+        background: '#fafafa',
+        boxShadow: '0 1px 2px rgba(0,0,0,.05)',
+        maxWidth: '360px',
+        margin: '10px 0 0 0',
+        fontFamily: 'inherit',
+        fontSize: '12px',
+        position: 'relative',
+        left: '-6px'
+      });
+
+      const title = document.createElement('div');
+      title.textContent = 'Quick Trainer Battle';
+      title.style.fontWeight = '700';
+      title.style.marginBottom = '6px';
+      card.appendChild(title);
+
+      const form = document.createElement('form');
+      Object.assign(form.style, { display: 'flex', gap: '6px', alignItems: 'center' });
+
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.placeholder = 'Enter trainer number…';
+      input.inputMode = 'numeric';
+      input.pattern = '\\d*';
+      Object.assign(input.style, {
+        flex: '1', minWidth: '120px', padding: '6px 8px',
+        border: '1px solid #ccc', borderRadius: '6px', fontSize: '12px'
+      });
+
+      try {
+        const last = localStorage.getItem(STORAGE_KEY);
+        if (last) input.value = last;
+      } catch (_) {}
+
+      const btn = document.createElement('button');
+      btn.type = 'submit';
+      btn.textContent = 'Battle';
+      Object.assign(btn.style, {
+        padding: '6px 12px', border: '1px solid #4caf50', background: '#4caf50',
+        color: '#fff', borderRadius: '6px', fontWeight: '700', cursor: 'pointer'
+      });
+
+      form.append(input, btn);
+      card.appendChild(form);
+
+      const extractId = (raw) => {
+        const m = String(raw || '').match(/\d{1,10}/);
+        return m ? m[0] : '';
+      };
+
+      input.addEventListener('blur', () => {
+        const id = extractId(input.value);
+        if (id) { try { localStorage.setItem(STORAGE_KEY, id); } catch (_) {} }
+      });
+
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const id = extractId(input.value);
+        if (!id) { input.focus(); input.select?.(); return; }
+        try { localStorage.setItem(STORAGE_KEY, id); } catch (_) {}
+        window.location.href =
+          `https://www.tppcrpg.net/battle.php?Battle=Trainer&Trainer=${encodeURIComponent(id)}`;
+      });
+
+      const mq = window.matchMedia('(max-width: 1100px)');
+      const applyResponsive = () => {
+        if (mq.matches) { card.style.left = '0'; card.style.maxWidth = '320px'; }
+        else            { card.style.left = '-6px'; card.style.maxWidth = '360px'; }
+      };
+      mq.addEventListener?.('change', applyResponsive);
+      applyResponsive();
+
+      return card;
+    }
+
+    function findAccountInfoTable() {
+      const needles = [/Account Information/i, /Total Pok[ée]mon/i, /Money/i, /Team Rank/i, /Pending Trades/i];
+      const tables = Array.from(document.querySelectorAll('table'));
+      let best = null, bestScore = 0;
+      for (const t of tables) {
+        const text = (t.textContent || '').replace(/\s+/g, ' ');
+        let score = 0;
+        needles.forEach(rx => { if (rx.test(text)) score++; });
+        if (score > bestScore) { best = t; bestScore = score; }
+      }
+      return bestScore >= 2 ? best : null;
+    }
+
+    function placeWidget() {
+      const existing = document.getElementById('tppc-qtb-compact') || buildWidget();
+      const accountTable = findAccountInfoTable();
+      if (accountTable && accountTable.parentElement) {
+        if (existing.previousElementSibling !== accountTable) {
+          accountTable.parentElement.insertBefore(existing, accountTable.nextSibling);
+        }
+        return true;
+      }
+      const badgesTable = Array.from(document.querySelectorAll('table'))
+        .find(t => /Badges Collected/i.test(t.textContent || ''));
+      if (badgesTable && badgesTable.parentElement) {
+        badgesTable.parentElement.insertBefore(existing, badgesTable);
+        return true;
+      }
+      (document.querySelector('#content, .content, .main, #main') || document.body).appendChild(existing);
+      return true;
+    }
+
+    placeWidget();
+    const obs = new MutationObserver(() => placeWidget());
+    obs.observe(document.documentElement, { childList: true, subtree: true });
+  }
+
+  /* =====================================================================
+   * MODULE: Items — Group, Search, Sort (Masonry + Scrap Metal merge)
+   *         — configure_roster.php
+   * ===================================================================== */
+  function moduleItems() {
+    const UL_ID = 'allPoke';
+    const KEY_SORT = 'tppc_items_ui:sort';
+    const TOKEN_NAME_RE = /\b(?:Item\s+)?Swap Token(?:s)?\b/i;
+    const TOKEN_VISIBLE_CAP = 10;
+
+    const ul = document.getElementById(UL_ID);
+    if (!ul) return;
+
+    const controls = document.createElement('div');
+    Object.assign(controls.style, {
+      display:'flex', flexWrap:'wrap', gap:'8px', alignItems:'center',
+      margin:'10px 0 12px',
+      font:'14px/1.2 system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif'
+    });
+
+    const search = document.createElement('input');
+    search.type = 'search';
+    search.placeholder = 'Search items…';
+    Object.assign(search.style, { padding:'6px 10px', border:'1px solid #bbb', borderRadius:'8px', minWidth:'220px' });
+
+    const sortSel = document.createElement('select');
+    sortSel.innerHTML = `
+      <option value="qty">Sort by quantity (desc)</option>
+      <option value="name">Sort by name (A→Z)</option>
+    `;
+    sortSel.value = localStorage.getItem(KEY_SORT) || 'qty';
+    Object.assign(sortSel.style, { padding:'6px 10px', border:'1px solid #bbb', borderRadius:'8px' });
+
+    controls.append(search, sortSel);
+    ul.parentElement.insertBefore(controls, ul);
+
+    const lis = [...ul.querySelectorAll(':scope > li')];
+    if (!lis.length) return;
+
+    const normalizeBase = (label) => {
+      const t = label.trim().replace(/^\u00A0+/, '');
+      const noHash = t.replace(/\s*#\d+$/,'').trim();
+      if (/^Scrap Metal\b/i.test(noHash)) return 'Scrap Metal';
+      return noHash;
+    };
+
+    const isSwapToken = (txt) => TOKEN_NAME_RE.test(normalizeBase(txt));
+
+    const hiddenTokenSet = new Set();
+    let tokenSeen = 0;
+    for (const li of lis) {
+      const txt = li.textContent || '';
+      if (isSwapToken(txt)) {
+        tokenSeen += 1;
+        if (tokenSeen > TOKEN_VISIBLE_CAP) hiddenTokenSet.add(li);
+      }
+    }
+    const visibleLis = lis.filter(li => !hiddenTokenSet.has(li));
+
+    const groups = new Map();
+    for (const li of visibleLis) {
+      const base = normalizeBase(li.textContent || '');
+      if (!groups.has(base)) groups.set(base, { name: base, items: [], count: 0 });
+      const g = groups.get(base);
+      g.items.push(li);
+      g.count++;
+    }
+
+    ul.innerHTML = '';
+    Object.assign(ul.style, {
+      listStyle:'none', padding:'0', margin:'0',
+      columnWidth:'340px', columnGap:'12px'
+    });
+
+    function makeGroupNode(group) {
+      const card = document.createElement('li');
+      card.className = 'tppc-item-group';
+      Object.assign(card.style, {
+        display:'inline-block', width:'100%',
+        background:'#f7f7f7', border:'1px solid #ddd', borderRadius:'10px',
+        padding:'0', overflow:'hidden', breakInside:'avoid',
+        WebkitColumnBreakInside:'avoid', pageBreakInside:'avoid',
+        margin:'0 0 12px'
+      });
+
+      const head = document.createElement('div');
+      Object.assign(head.style, {
+        display:'flex', alignItems:'center', gap:'10px',
+        padding:'8px 10px', cursor:'pointer', userSelect:'none',
+        background:'#f0f0f0', borderBottom:'1px solid #e6e6e6'
+      });
+
+      const caret = document.createElement('span');
+      caret.textContent = '▾'; caret.style.opacity = '.75';
+
+      const title = document.createElement('strong');
+      title.textContent = `${group.name} (${group.count})`;
+      title.style.flex = '1';
+
+      const selAll = document.createElement('label');
+      Object.assign(selAll.style, { display:'inline-flex', alignItems:'center', gap:'6px', fontWeight:'600', fontSize:'12px' });
+      const selAllCb = document.createElement('input');
+      selAllCb.type = 'checkbox';
+      selAll.title = 'Select all in this group';
+      selAll.append(selAllCb, document.createTextNode('All'));
+
+      head.append(caret, title, selAll);
+      card.appendChild(head);
+
+      const body = document.createElement('ul');
+      Object.assign(body.style, {
+        listStyle:'none', margin:'0', padding:'8px 10px 10px',
+        display:'grid', gridTemplateColumns:'repeat(auto-fit, minmax(220px, 1fr))',
+        gap:'6px 12px'
+      });
+
+      group.items.forEach(li => {
+        li.style.margin = '0';
+        li.style.padding = '0';
+        body.appendChild(li);
+      });
+
+      card.appendChild(body);
+
+      head.addEventListener('click', (e) => {
+        if (e.target === selAllCb) return;
+        const isHidden = body.style.display === 'none';
+        body.style.display = isHidden ? '' : 'none';
+        caret.textContent = isHidden ? '▾' : '▸';
+      });
+
+      selAllCb.addEventListener('change', () => {
+        body.querySelectorAll('input[type="checkbox"]').forEach(cb => { cb.checked = selAllCb.checked; });
+      });
+      body.addEventListener('change', () => {
+        const cbs = [...body.querySelectorAll('input[type="checkbox"]')];
+        const checked = cbs.filter(cb => cb.checked).length;
+        selAllCb.indeterminate = checked > 0 && checked < cbs.length;
+        selAllCb.checked = checked === cbs.length;
+      });
+
+      return card;
+    }
+
+    function render() {
+      const mode = sortSel.value;
+      const arr = [...groups.values()];
+      if (mode === 'qty') arr.sort((a,b)=> b.count - a.count || a.name.localeCompare(b.name));
+      else arr.sort((a,b)=> a.name.localeCompare(b.name));
+
+      const q = search.value.trim().toLowerCase();
+      ul.innerHTML = '';
+      arr.forEach(g => {
+        const matchGroup = g.name.toLowerCase().includes(q);
+        const matchItem  = g.items.some(li => (li.textContent||'').toLowerCase().includes(q));
+        if (!q || matchGroup || matchItem) ul.appendChild(makeGroupNode(g));
+      });
+    }
+
+    render();
+    search.addEventListener('input', render);
+    sortSel.addEventListener('change', () => { try{ localStorage.setItem(KEY_SORT, sortSel.value); }catch{} render(); });
+
+    if (hiddenTokenSet.size > 0) {
+      const note = document.createElement('div');
+      note.textContent = `Swap Tokens: showing first ${TOKEN_VISIBLE_CAP} (hiding ${hiddenTokenSet.size} more).`;
+      Object.assign(note.style, { fontSize:'12px', opacity:.7, marginTop:'6px' });
+      controls.appendChild(note);
+    }
+  }
+
+  /* =====================================================================
+   * MODULE: Login Favorites (Trainer IDs + Labels)  — login.php
+   * ===================================================================== */
+  function moduleLoginFavorites() {
+    const KEY = 'tppc_login_favs';
+    const $  = (s, r=document) => r.querySelector(s);
+
+    function sanitizeId(v) {
+      return String(v || '').replace(/[^\d]/g, '').slice(0, 20);
+    }
+
+    function loadFavs() {
+      try {
+        const raw = localStorage.getItem(KEY);
+        const arr = raw ? JSON.parse(raw) : [];
+        if (!Array.isArray(arr)) return [];
+        if (arr.length && typeof arr[0] === 'string') {
+          return arr.map(s => sanitizeId(s)).filter(Boolean).map(id => ({ id, tag: '' }));
+        }
+        return arr.map(x => {
+          if (typeof x === 'string') return { id: sanitizeId(x), tag: '' };
+          const id  = sanitizeId(x && (x.id || x.num || x.trainer || x.value));
+          const tag = (x && typeof x.tag === 'string') ? x.tag : '';
+          return id ? { id, tag } : null;
+        }).filter(Boolean);
+      } catch { return []; }
+    }
+
+    function saveFavs(arr) { localStorage.setItem(KEY, JSON.stringify(arr)); }
+    function upsertFavorite(id, tag) {
+      const favs = loadFavs().filter(x => x.id !== id);
+      favs.push({ id, tag });
+      saveFavs(favs);
+    }
+    function updateTag(id, newTag) {
+      const favs = loadFavs().map(x => x.id === id ? { ...x, tag: newTag } : x);
+      saveFavs(favs);
+    }
+    function removeFavorite(id) {
+      const favs = loadFavs().filter(x => x.id !== id);
+      saveFavs(favs);
+    }
+
+    function buildUI() {
+      const form    = $('#inner form.notice');
+      const loginId = form && form.querySelector('input[name="LoginID"]');
+      const pass    = form && form.querySelector('input[type="password"]');
+      if (!form || !loginId) return;
+
+      const wrap = document.createElement('div');
+      wrap.id = 'tppc-login-favs';
+      wrap.innerHTML = `
+        <h3 style="margin-top:14px;">Favorites</h3>
+        <div class="favs-card">
+          <div class="favs-add">
+            <input type="text" inputmode="numeric" pattern="\\d*" placeholder="Trainer number…" class="favs-input-id">
+            <input type="text" placeholder="Label (optional)…" class="favs-input-tag">
+            <button type="button" class="favs-save" title="Save number + label">Save</button>
+            <button type="button" class="favs-save-current" title="Save what’s in the Login box (with optional label)">Save Current</button>
+            <button type="button" class="favs-clear" title="Remove all favorites">Clear</button>
+          </div>
+          <div class="favs-list" aria-live="polite"></div>
+        </div>
+      `;
+      form.appendChild(wrap);
+
+      const style = document.createElement('style');
+      style.textContent = `
+        #tppc-login-favs .favs-card{ border:1px solid #ddd; border-radius:8px; padding:10px; margin-top:6px; }
+        #tppc-login-favs .favs-add{ display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px; }
+        #tppc-login-favs .favs-input-id, #tppc-login-favs .favs-input-tag{
+          flex:1 1 200px; min-width:180px; padding:6px 8px; border:1px solid #ccc; border-radius:6px;
+        }
+        #tppc-login-favs .favs-save, #tppc-login-favs .favs-save-current, #tppc-login-favs .favs-clear{
+          padding:6px 10px; border:1px solid #bbb; background:#f7f7f7; border-radius:6px; font-weight:700; cursor:pointer;
+        }
+        #tppc-login-favs .favs-list{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+        #tppc-login-favs .fav-chip{
+          display:inline-flex; align-items:center; gap:8px;
+          border:1px solid #bbb; background:#fff; border-radius:999px;
+          padding:6px 10px; cursor:pointer; user-select:none;
+        }
+        #tppc-login-favs .fav-chip .num{ font-weight:700; }
+        #tppc-login-favs .fav-chip .tag{ opacity:0.8; }
+        #tppc-login-favs .fav-chip .sep{ opacity:0.5; }
+        #tppc-login-favs .fav-chip .btn{
+          font-weight:700; cursor:pointer; border:none; background:transparent; padding:0 2px; margin:0 0 0 2px;
+        }
+        #tppc-login-favs .fav-chip .btn:hover{ text-decoration:underline; }
+      `;
+      document.head.appendChild(style);
+
+      const idInput   = wrap.querySelector('.favs-input-id');
+      const tagInput  = wrap.querySelector('.favs-input-tag');
+      const saveBtn   = wrap.querySelector('.favs-save');
+      const saveCur   = wrap.querySelector('.favs-save-current');
+      const clearBtn  = wrap.querySelector('.favs-clear');
+      const listEl    = wrap.querySelector('.favs-list');
+
+      function render() {
+        const favs = loadFavs();
+        listEl.innerHTML = '';
+        if (!favs.length) {
+          const empty = document.createElement('div');
+          empty.textContent = 'No favorites yet.';
+          empty.style.opacity = '0.75';
+          listEl.appendChild(empty);
+          return;
+        }
+        favs.sort((a, b) => (a.id.localeCompare(b.id, undefined, { numeric: true })));
+
+        favs.forEach(({ id, tag }) => {
+          const chip = document.createElement('div');
+          chip.className = 'fav-chip';
+          chip.title = 'Click to fill LoginID';
+
+          const num = document.createElement('span');
+          num.className = 'num';
+          num.textContent = id;
+          chip.appendChild(num);
+
+          if (tag) {
+            const sep = document.createElement('span');
+            sep.className = 'sep';
+            sep.textContent = '—';
+            const tagEl = document.createElement('span');
+            tagEl.className = 'tag';
+            tagEl.textContent = tag;
+            chip.appendChild(sep);
+            chip.appendChild(tagEl);
+          }
+
+          const edit = document.createElement('button');
+          edit.className = 'btn';
+          edit.type = 'button';
+          edit.title = 'Edit label';
+          edit.textContent = '✎';
+          edit.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const next = prompt(`Edit label for ${id}:`, tag || '');
+            if (next === null) return;
+            updateTag(id, (next || '').trim());
+            render();
+          });
+
+          const del = document.createElement('button');
+          del.className = 'btn';
+          del.type = 'button';
+          del.title = 'Remove';
+          del.textContent = '×';
+          del.addEventListener('click', (e) => {
+            e.stopPropagation();
+            removeFavorite(id);
+            render();
+          });
+
+          chip.addEventListener('click', () => {
+            loginId.value = id;
+            if (pass) pass.focus(); else loginId.focus();
+          });
+
+          chip.appendChild(edit);
+          chip.appendChild(del);
+          listEl.appendChild(chip);
+        });
+      }
+
+      function addFavoriteFrom(idValue, tagValue) {
+        const id  = sanitizeId(idValue);
+        const tag = (tagValue || '').trim();
+        if (!id) { idInput.focus(); return; }
+        upsertFavorite(id, tag);
+        render();
+      }
+
+      saveBtn.addEventListener('click', () => {
+        addFavoriteFrom(idInput.value, tagInput.value);
+        idInput.value = '';
+        tagInput.value = '';
+        idInput.focus();
+      });
+
+      [idInput, tagInput].forEach(inp => {
+        inp.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') { e.preventDefault(); saveBtn.click(); }
+        });
+      });
+
+      saveCur.addEventListener('click', () => {
+        addFavoriteFrom(loginId.value, tagInput.value);
+        tagInput.value = '';
+        idInput.value = '';
+        idInput.focus();
+      });
+
+      clearBtn.addEventListener('click', () => {
+        const favs = loadFavs();
+        if (!favs.length) return;
+        if (confirm(`Clear all favorites (${favs.length})?`)) { saveFavs([]); render(); }
+      });
+
+      render();
+    }
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', buildUI);
+    } else {
+      buildUI();
+    }
+  }
+
+  /* =====================================================================
+   * MODULE: Trade Favorites (Labels + Drag to Reorder)  — create_trade.php
+   * ===================================================================== */
+  function moduleTradeFavorites() {
+    const KEY_NEW = 'tppc_trade_favs_v2';
+    const KEY_OLD = 'tppc_trade_favs';
+    const $  = (s, r=document) => r.querySelector(s);
+    const $$ = (s, r=document) => Array.from(r.querySelectorAll(s));
+
+    function sanitizeId(v) {
+      return String(v || '').replace(/[^\d]/g, '').replace(/^0+/, '');
+    }
+    function loadFavs() {
+      try {
+        const raw = localStorage.getItem(KEY_NEW);
+        if (raw) {
+          const arr = JSON.parse(raw);
+          if (Array.isArray(arr)) return arr.filter(x => x && x.id);
+        }
+      } catch {}
+      try {
+        const oldRaw = localStorage.getItem(KEY_OLD);
+        if (oldRaw) {
+          const ids = JSON.parse(oldRaw);
+          if (Array.isArray(ids)) {
+            const migrated = ids.map(id => ({ id: sanitizeId(id), label: '' })).filter(x => x.id);
+            saveFavs(migrated);
+            localStorage.removeItem(KEY_OLD);
+            return migrated;
+          }
+        }
+      } catch {}
+      return [];
+    }
+    function saveFavs(arr) { localStorage.setItem(KEY_NEW, JSON.stringify(arr)); }
+    function upsertFav(id, label='') {
+      id = sanitizeId(id);
+      if (!id) return;
+      const list = loadFavs().filter(f => f.id !== id);
+      list.push({ id, label: (label || '').trim() });
+      saveFavs(list);
+    }
+    function removeFav(id) {
+      const list = loadFavs().filter(f => f.id !== id);
+      saveFavs(list);
+    }
+    function reorderFavs(fromIdx, toIdx) {
+      const list = loadFavs();
+      if (fromIdx < 0 || toIdx < 0 || fromIdx >= list.length || toIdx >= list.length) return;
+      const [moved] = list.splice(fromIdx, 1);
+      list.splice(toIdx, 0, moved);
+      saveFavs(list);
+    }
+    function renameFav(id, newLabel) {
+      const list = loadFavs();
+      const f = list.find(x => x.id === id);
+      if (f) { f.label = (newLabel || '').trim(); saveFavs(list); }
+    }
+    function clearFavs() { saveFavs([]); }
+
+    function buildUI() {
+      const inner  = $('#inner');
+      const left   = $('#inner .leftCol') || inner;
+      const form   = $('#inner .leftCol form');
+      const idBox  = form && form.querySelector('input[name="id"]');
+      const submit = form && form.querySelector('input.submit[value="Begin Trade"]');
+      if (!inner || !left || !form || !idBox || !submit) return;
+
+      const wrap = document.createElement('div');
+      wrap.id = 'tppc-trade-favs';
+      wrap.innerHTML = `
+        <h3 style="margin-top:14px;">Favorites</h3>
+        <div class="favs-card">
+          <div class="favs-add">
+            <input type="text" inputmode="numeric" pattern="\\d*" placeholder="Trainer # (e.g., 436451)" class="favs-id">
+            <input type="text" placeholder="Label (optional)" class="favs-label">
+            <button type="button" class="favs-save">Save</button>
+            <button type="button" class="favs-clear" title="Remove all favorites">Clear</button>
+          </div>
+          <div class="favs-list" aria-live="polite"></div>
+        </div>
+      `;
+      left.appendChild(wrap);
+
+      const style = document.createElement('style');
+      style.textContent = `
+        #tppc-trade-favs .favs-card{ border:1px solid #ddd; border-radius:8px; padding:10px; margin-top:6px; }
+        #tppc-trade-favs .favs-add{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:8px; }
+        #tppc-trade-favs .favs-id, #tppc-trade-favs .favs-label{ padding:6px 8px; border:1px solid #ccc; border-radius:6px; }
+        #tppc-trade-favs .favs-id{ flex:1 1 160px; min-width:160px; }
+        #tppc-trade-favs .favs-label{ flex:1 1 160px; min-width:160px; }
+        #tppc-trade-favs .favs-save, #tppc-trade-favs .favs-clear{
+          padding:6px 10px; border:1px solid #bbb; background:#f7f7f7; border-radius:6px; font-weight:700; cursor:pointer;
+        }
+        #tppc-trade-favs .favs-list{ display:flex; flex-direction:column; gap:6px; }
+        .fav-item{ display:flex; align-items:center; gap:8px; border:1px solid #bbb; border-radius:8px; background:#fff; padding:6px 8px; }
+        .fav-handle{ cursor:grab; user-select:none; font-weight:700; padding:0 6px; border-right:1px dashed #ccc; }
+        .fav-chip{ display:flex; align-items:baseline; gap:8px; cursor:pointer; user-select:none; flex:1 1 auto; }
+        .fav-chip .label{ font-weight:700; }
+        .fav-chip .num{ opacity:.85; }
+        .fav-actions{ display:flex; gap:6px; }
+        .fav-actions button{ border:1px solid #bbb; background:#f7f7f7; border-radius:6px; padding:4px 8px; cursor:pointer; font-weight:700; }
+        .fav-item.dragging{ opacity:.6; }
+        .fav-item.dragover{ outline:2px dashed #bbb; }
+      `;
+      document.head.appendChild(style);
+
+      const idInput    = wrap.querySelector('.favs-id');
+      const labelInput = wrap.querySelector('.favs-label');
+      const saveBtn    = wrap.querySelector('.favs-save');
+      const clearBtn   = wrap.querySelector('.favs-clear');
+      const listEl     = wrap.querySelector('.favs-list');
+
+      function render() {
+        const favs = loadFavs();
+        listEl.innerHTML = '';
+        if (!favs.length) {
+          const empty = document.createElement('div');
+          empty.textContent = 'No favorites yet.';
+          empty.style.opacity = '0.75';
+          listEl.appendChild(empty);
+          return;
+        }
+        favs.forEach((f, index) => {
+          const item = document.createElement('div');
+          item.className = 'fav-item';
+          item.setAttribute('draggable', 'true');
+          item.dataset.index = String(index);
+
+          const handle = document.createElement('div');
+          handle.className = 'fav-handle';
+          handle.title = 'Drag to reorder';
+          handle.textContent = '⋮⋮';
+
+          const chip = document.createElement('div');
+          chip.className = 'fav-chip';
+          chip.title = 'Click to fill and begin trade';
+          const labelSpan = document.createElement('span');
+          labelSpan.className = 'label';
+          labelSpan.textContent = f.label || '(No label)';
+          const numSpan = document.createElement('span');
+          numSpan.className = 'num';
+          numSpan.textContent = `#${f.id}`;
+          chip.appendChild(labelSpan);
+          chip.appendChild(numSpan);
+
+          const actions = document.createElement('div');
+          actions.className = 'fav-actions';
+          const editBtn = document.createElement('button');
+          editBtn.type = 'button';
+          editBtn.textContent = 'Edit';
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.textContent = 'Delete';
+
+          actions.appendChild(editBtn);
+          actions.appendChild(delBtn);
+
+          chip.addEventListener('click', () => {
+            idBox.value = f.id;
+            if (typeof submit.click === 'function') submit.click();
+            else submit.dispatchEvent(new MouseEvent('click', { bubbles:true, cancelable:true }));
+          });
+
+          editBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const current = f.label || '';
+            const next = prompt('Label for #' + f.id, current);
+            if (next !== null) { renameFav(f.id, next); render(); }
+          });
+
+          delBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            removeFav(f.id);
+            render();
+          });
+
+          let dragEnabledFromHandle = false;
+          handle.addEventListener('mousedown', () => dragEnabledFromHandle = true);
+          handle.addEventListener('mouseup',   () => dragEnabledFromHandle = false);
+
+          item.addEventListener('dragstart', (e) => {
+            if (!dragEnabledFromHandle) { e.preventDefault(); return; }
+            item.classList.add('dragging');
+            e.dataTransfer.setData('text/plain', item.dataset.index || '0');
+            e.dataTransfer.effectAllowed = 'move';
+          });
+          item.addEventListener('dragend', () => {
+            item.classList.remove('dragging');
+            $$(`.fav-item`, listEl).forEach(el => el.classList.remove('dragover'));
+          });
+          item.addEventListener('dragover', (e) => {
+            e.preventDefault();
+            item.classList.add('dragover');
+            e.dataTransfer.dropEffect = 'move';
+          });
+          item.addEventListener('dragleave', () => item.classList.remove('dragover'));
+          item.addEventListener('drop', (e) => {
+            e.preventDefault();
+            item.classList.remove('dragover');
+            const from = parseInt(e.dataTransfer.getData('text/plain') || '0', 10);
+            const to   = parseInt(item.dataset.index || '0', 10);
+            if (!Number.isNaN(from) && !Number.isNaN(to) && from !== to) {
+              reorderFavs(from, to);
+              render();
+            }
+          });
+
+          item.appendChild(handle);
+          item.appendChild(chip);
+          item.appendChild(actions);
+          listEl.appendChild(item);
+        });
+      }
+
+      function addFavorite() {
+        const id    = sanitizeId(idInput.value);
+        const label = (labelInput.value || '').trim();
+        if (!id) { idInput.focus(); return; }
+        upsertFav(id, label);
+        idInput.value = '';
+        labelInput.value = '';
+        render();
+        idInput.focus();
+      }
+
+      saveBtn.addEventListener('click', addFavorite);
+      clearBtn.addEventListener('click', () => {
+        if (!loadFavs().length) return;
+        if (confirm('Clear all favorites?')) { clearFavs(); render(); }
+      });
+      idInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addFavorite(); }});
+      labelInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addFavorite(); }});
+
+      render();
+    }
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', buildUI);
+    } else {
+      buildUI();
+    }
+  }
+
+  /* =====================================================================
+   * MODULE: Trade — Search + Inline Confirm + Checkbox Select
+   *         — create_trade.php
+   * ===================================================================== */
+  function moduleTradeSearch() {
+    const debounce = (fn, wait=200) => {
+      let t; return (...args)=>{ clearTimeout(t); t=setTimeout(()=>fn(...args), wait); };
+    };
+
+    function addSearchBox(selectEl, placeholder) {
+      if (!selectEl || selectEl._hasSearch) return;
+      selectEl._hasSearch = true;
+
+      Array.from(selectEl.options).forEach(opt => {
+        if (!opt.dataset.fulltext) opt.dataset.fulltext = opt.textContent;
+        opt.hidden = false;
+      });
+
+      const wrap = document.createElement('div');
+      wrap.style.marginBottom = '6px';
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.placeholder = placeholder;
+      input.style.width = '50%';
+      input.style.boxSizing = 'border-box';
+      input.style.padding = '6px 8px';
+      wrap.appendChild(input);
+      selectEl.parentNode.insertBefore(wrap, selectEl);
+
+      const doFilter = debounce(() => {
+        const q = input.value.trim().toLowerCase();
+        const opts = Array.from(selectEl.options);
+        if (!q) { opts.forEach(o => o.hidden = false); return; }
+        for (const o of opts) {
+          const text = (o.dataset.fulltext || o.textContent || '').toLowerCase();
+          o.hidden = !text.includes(q);
+        }
+      }, 120);
+
+      input.addEventListener('input', doFilter);
+    }
+
+    function enableCheckboxSelect(selectEl) {
+      if (!selectEl || selectEl._checkboxBound) return;
+      selectEl._checkboxBound = true;
+      selectEl.multiple = true;
+      selectEl._lastIndex = -1;
+
+      const lockScroll = (fn) => {
+        const st = selectEl.scrollTop;
+        fn();
+        selectEl.scrollTop = st;
+        requestAnimationFrame(() => { selectEl.scrollTop = st; });
+        setTimeout(() => { selectEl.scrollTop = st; }, 0);
+      };
+
+      const toggleAtIndex = (idx, additiveRange=false) => {
+        if (idx < 0) return;
+        if (additiveRange && Number.isInteger(selectEl._lastIndex) && selectEl._lastIndex >= 0) {
+          const start = Math.min(selectEl._lastIndex, idx);
+          const end   = Math.max(selectEl._lastIndex, idx);
+          for (let i = start; i <= end; i++) {
+            const o = selectEl.options[i];
+            if (o && !o.hidden && !o.disabled) o.selected = true;
+          }
+        } else {
+          const o = selectEl.options[idx];
+          if (o && !o.hidden && !o.disabled) o.selected = !o.selected;
+          selectEl._lastIndex = idx;
+        }
+        selectEl.dispatchEvent(new Event('input',  { bubbles: true }));
+        selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+
+      selectEl.addEventListener('mousedown', (e) => {
+        const opt = e.target && e.target.tagName === 'OPTION' ? e.target : null;
+        if (!opt) return;
+        e.preventDefault();
+        lockScroll(() => toggleAtIndex(opt.index, e.shiftKey));
+      });
+
+      selectEl.addEventListener('click', (e) => {
+        if (e.target && e.target.tagName === 'OPTION') e.preventDefault();
+      }, true);
+
+      selectEl.addEventListener('keydown', (e) => {
+        if (e.code !== 'Space') return;
+        e.preventDefault();
+        lockScroll(() => toggleAtIndex(selectEl.selectedIndex, false));
+      });
+    }
+
+    function setupSearchesAndCheckbox() {
+      const left  = document.querySelector('select[name="CP[]"], #CP');
+      const right = document.querySelector('select[name="FP[]"], #FP');
+      if (left)  { addSearchBox(left,  'Search your Pokémon…');  enableCheckboxSelect(left); }
+      if (right) { addSearchBox(right, 'Search their Pokémon…'); enableCheckboxSelect(right); }
+    }
+
+    let bypassConfirm = false;
+
+    function setupInlineConfirm() {
+      const continueBtn = Array.from(document.querySelectorAll('input.submit[type="submit"]'))
+        .find(btn => /continue/i.test(btn.value || btn.getAttribute('value') || ''));
+      if (!continueBtn || continueBtn._hasInlineConfirm) return;
+      continueBtn._hasInlineConfirm = true;
+
+      const panel = document.createElement('div');
+      panel.style.display = 'none';
+      panel.style.margin = '10px 0';
+      panel.style.padding = '10px';
+      panel.style.border = '1px solid #ccc';
+      panel.style.borderRadius = '8px';
+      panel.style.background = '#f9fafb';
+      panel.style.boxShadow = '0 1px 3px rgba(0,0,0,.06)';
+      panel.id = 'tppc-trade-summary';
+
+      const title = document.createElement('div');
+      title.textContent = 'Trade summary';
+      title.style.fontWeight = '700';
+      title.style.marginBottom = '8px';
+      panel.appendChild(title);
+
+      const cols = document.createElement('div');
+      cols.style.display = 'grid';
+      cols.style.gridTemplateColumns = '1fr 1fr';
+      cols.style.gap = '10px';
+
+      const leftBox  = document.createElement('div');
+      const rightBox = document.createElement('div');
+      [leftBox, rightBox].forEach(box => {
+        box.style.border = '1px solid #e5e7eb';
+        box.style.borderRadius = '6px';
+        box.style.background = '#fff';
+        box.style.maxHeight = '220px';
+        box.style.overflow = 'auto';
+        box.style.fontSize = '12px';
+        box.style.lineHeight = '1.4';
+      });
+
+      const leftHead  = document.createElement('div');
+      leftHead.textContent = 'Your side';
+      leftHead.style.fontWeight = '600';
+      leftHead.style.padding = '8px';
+      leftHead.style.borderBottom = '1px solid #e5e7eb';
+      const leftList  = document.createElement('div'); leftList.style.padding = '8px';
+
+      const rightHead = document.createElement('div');
+      rightHead.textContent = "Their side";
+      rightHead.style.fontWeight = '600';
+      rightHead.style.padding = '8px';
+      rightHead.style.borderBottom = '1px solid #e5e7eb';
+      const rightList = document.createElement('div'); rightList.style.padding = '8px';
+
+      leftBox.append(leftHead, leftList);
+      rightBox.append(rightHead, rightList);
+      cols.append(leftBox, rightBox);
+      panel.appendChild(cols);
+
+      const actions = document.createElement('div');
+      actions.style.display = 'flex';
+      actions.style.gap = '8px';
+      actions.style.marginTop = '10px';
+
+      const proceed = document.createElement('button');
+      proceed.type = 'button';
+      proceed.textContent = 'Proceed';
+      proceed.style.padding = '8px 12px';
+      proceed.style.background = 'rgb(40,167,69)';
+      proceed.style.color = '#fff';
+      proceed.style.border = 'none';
+      proceed.style.borderRadius = '6px';
+      proceed.style.fontWeight = '700';
+      proceed.style.cursor = 'pointer';
+      proceed.addEventListener('click', () => {
+        bypassConfirm = true;
+        panel.style.display = 'none';
+        continueBtn.click();
+        setTimeout(()=>bypassConfirm=false, 0);
+      });
+
+      const backBtn = document.createElement('button');
+      backBtn.type = 'button';
+      backBtn.textContent = 'Back';
+      backBtn.style.padding = '8px 12px';
+      backBtn.style.background = '#e5e7eb';
+      backBtn.style.border = '1px solid #d1d5db';
+      backBtn.style.borderRadius = '6px';
+      backBtn.style.cursor = 'pointer';
+      backBtn.addEventListener('click', () => { panel.style.display = 'none'; });
+
+      actions.append(proceed, backBtn);
+      panel.appendChild(actions);
+
+      const btnRow = continueBtn.closest('p') || continueBtn.parentElement;
+      btnRow.parentNode.insertBefore(panel, btnRow);
+
+      continueBtn.addEventListener('click', (e) => {
+        if (bypassConfirm) return;
+        e.preventDefault(); e.stopPropagation();
+
+        const form  = continueBtn.closest('form') || document.querySelector('form');
+        const left  = form?.querySelector('select[name="CP[]"], #CP');
+        const right = form?.querySelector('select[name="FP[]"], #FP');
+
+        const leftSel  = left  ? Array.from(left.selectedOptions).map(o => (o.dataset.fulltext || o.textContent).trim())  : [];
+        const rightSel = right ? Array.from(right.selectedOptions).map(o => (o.dataset.fulltext || o.textContent).trim()) : [];
+
+        const renderList = (node, arr) => {
+          node.innerHTML = '';
+          if (!arr.length) {
+            const em = document.createElement('div');
+            em.style.opacity = '.7';
+            em.textContent = 'No Pokémon selected';
+            node.appendChild(em);
+            return;
+          }
+          const ul = document.createElement('ul');
+          ul.style.margin = '0';
+          ul.style.padding = '0 0 0 16px';
+          arr.forEach(t => {
+            const li = document.createElement('li');
+            li.textContent = t;
+            ul.appendChild(li);
+          });
+          node.appendChild(ul);
+        };
+
+        renderList(leftList, leftSel);
+        renderList(rightList, rightSel);
+
+        panel.style.display = 'block';
+        panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }, { capture: true });
+    }
+
+    function init() {
+      setupSearchesAndCheckbox();
+      setupInlineConfirm();
+    }
+    init();
+
+    const obs = new MutationObserver(() => init());
+    obs.observe(document.documentElement, { childList: true, subtree: true });
+  }
+
+  /* =====================================================================
+   * MODULE: Profile — Search + Centered Rarity Buttons  — profile.php
+   * ===================================================================== */
+  function moduleProfileSearch() {
+    const $  = (s, r=document) => r.querySelector(s);
+    const $$ = (s, r=document) => Array.from(r.querySelectorAll(s));
+
+    const list = $('#allPoke');
+    if (!list) return;
+
+    const items = $$(':scope > li', list);
+    if (!items.length) return;
+
+    (function injectCSS(){
+      if (document.getElementById('tm-prof-search-ul-css')) return;
+      const s = document.createElement('style');
+      s.id = 'tm-prof-search-ul-css';
+      s.textContent = `
+        #tm-prof-searchbar {
+          position: sticky; top: 0; z-index: 15; background: #fff;
+          border: 1px solid #eee; box-shadow: 0 1px 0 rgba(0,0,0,.03);
+          padding: 10px 12px; margin: 10px 0 12px;
+          display: grid; grid-template-columns: 1fr; gap: 8px;
+          justify-content: center; border-radius: 10px;
+        }
+        #tm-prof-controls { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; align-items: center; }
+        .tm-btn {
+          appearance: none; border: 1px solid #d0d0d0; background: #f8f8f8;
+          padding: 6px 10px; border-radius: 10px; cursor: pointer; font-size: 13px; user-select: none;
+        }
+        .tm-btn:hover { filter: brightness(0.97); }
+        .tm-btn[aria-pressed="true"] {
+          background: #e9f1ff; border-color: #6aa5ff; box-shadow: 0 0 0 2px rgba(106,165,255,.18) inset;
+        }
+        .tm-sep { width: 1px; height: 20px; background: #ddd; margin: 0 2px; }
+        #tm-prof-search-row { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; align-items: center; }
+        #tm-prof-q {
+          width: 340px; max-width: 90vw; padding: 8px 10px;
+          border: 1px solid #cfcfcf; border-radius: 10px; outline: none; font-size: 14px;
+        }
+        #tm-prof-q:focus { border-color: #6aa5ff; box-shadow: 0 0 0 3px rgba(106,165,255,.2); }
+        #tm-prof-clear {
+          padding: 8px 12px; border: 1px solid #d0d0d0; border-radius: 10px;
+          background: #f7f7f7; cursor: pointer; font-size: 13px;
+        }
+        #tm-prof-clear:hover { filter: brightness(0.97); }
+        #tm-prof-count { font-size: 13px; color: #555; margin-left: 4px; }
+        .tm-prof-hide { display: none !important; }
+        #allPoke { margin-top: 6px; }
+        #allPoke > li { padding: 2px 0; }
+      `;
+      document.head.appendChild(s);
+    })();
+
+    const bar = document.createElement('div');
+    bar.id = 'tm-prof-searchbar';
+    bar.innerHTML = `
+      <div id="tm-prof-controls" aria-label="Filters and group show-only"></div>
+      <div id="tm-prof-search-row">
+        <input id="tm-prof-q" type="search" autocomplete="off">
+        <button id="tm-prof-clear" type="button" title="Clear search" class="tm-btn">Clear</button>
+        <span id="tm-prof-count"></span>
+      </div>
+    `;
+    list.parentNode.insertBefore(bar, list);
+
+    const controls = $('#tm-prof-controls', bar);
+    const input    = $('#tm-prof-q', bar);
+    const clearBt  = $('#tm-prof-clear', bar);
+    const countEl  = $('#tm-prof-count', bar);
+
+    const raritySelect = $('#aPF');
+    if (raritySelect) raritySelect.style.display = 'none';
+
+    const profileId = (location.search.match(/[?&]id=(\d+)/)?.[1]) || 'unknown';
+    const cacheKeyQ = `tm_prof_ul_q_${profileId}`;
+    const cacheKeyR = `tm_prof_ul_rarity_${profileId}`;
+    const cacheKeyG = `tm_prof_ul_group_${profileId}`;
+
+    items.forEach((li, i) => li.dataset.tmIndex = String(i));
+
+    const legendNames = `
+Arceus
+Articuno
+Azelf
+Blacephalon
+Buzzwole
+Calyrex
+Celebi
+Celesteela
+Cobalion
+Cosmoem
+Cosmog
+Cresselia
+Darkrai
+Deoxys
+Dialga
+Diancie
+Enamorus
+Entei
+Eternatus
+G-Max Melmetal
+G-Max Urshifu
+Genesect
+Giratina
+Glastrier
+Groudon
+Guzzlord
+Heatran
+Ho-oh
+Hoopa
+Jirachi
+Kartana
+Keldeo
+Kubfu
+Kyogre
+Kyurem
+Landorus
+Latias
+Latios
+Lugia
+Lunala
+Magearna
+Manaphy
+Marshadow
+Mega Diancie
+Mega Latias
+Mega Latios
+Mega Mewtwo X
+Mega Mewtwo Y
+Mega Rayquaza
+Melmetal
+Meloetta
+Meltan
+Mesprit
+Mew
+Mewtwo
+Moltres
+Naganadel
+Necrozma
+Nihilego
+Palkia
+Pheromosa
+Phione
+Poipole
+Primal Groudon
+Primal Kyogre
+Raikou
+Rayquaza
+Regice
+Regidrago
+Regieleki
+Regigigas
+Regirock
+Registeel
+Reshiram
+Shaymin
+Silvally
+Solgaleo
+Spectrier
+Stakataka
+Suicune
+Tapu Bulu
+Tapu Fini
+Tapu Koko
+Tapu Lele
+Terrakion
+Thundurus
+Tornadus
+Type: Null
+Urshifu
+Uxie
+Victini
+Virizion
+Volcanion
+Xerneas
+Xurkitree
+Yveltal
+Zacian
+Zamazenta
+Zapdos
+Zarude
+Zekrom
+Zeraora
+Zygarde
+`.trim().split(/\r?\n/).map(s => s.trim().toLowerCase()).filter(Boolean);
+
+    const dataset = items.map(li => {
+      const raw = li.textContent || '';
+      const lower = raw.toLowerCase();
+
+      let type = 'normal';
+      const m = raw.match(/^\s*(Golden|Shiny|Dark)\s?[A-Z]/);
+      if (m) type = m[1].toLowerCase();
+
+      const hasMale    = raw.includes('♂');
+      const hasFemale  = raw.includes('♀');
+      const hasUnknown = raw.includes('(?)');
+
+      let gender = 'genderless';
+      if (hasMale) gender = 'male';
+      else if (hasFemale) gender = 'female';
+      else if (hasUnknown) gender = 'unknown';
+
+      const isLegend = legendNames.some(name => lower.includes(name));
+
+      li.dataset.tmType    = type;
+      li.dataset.tmGender  = gender;
+      li.dataset.tmLegend  = isLegend ? '1' : '0';
+
+      const q = lower.replace(/\s+/g, ' ');
+      return { el: li, q, type, gender, isLegend };
+    });
+
+    const RARITY = [
+      ['all','All'], ['normal','Normal'], ['shiny','Shiny'], ['dark','Dark'], ['golden','Golden'],
+    ];
+    let currentRarity = sessionStorage.getItem(cacheKeyR) || 'all';
+
+    const rarityButtons = RARITY.map(([value, label]) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'tm-btn';
+      b.textContent = label;
+      b.dataset.value = value;
+      b.setAttribute('aria-pressed', String(currentRarity === value));
+      b.addEventListener('click', () => {
+        currentRarity = value;
+        sessionStorage.setItem(cacheKeyR, currentRarity);
+        updateRarityButtons();
+        if (raritySelect) {
+          const map = { all:'', normal:'N', shiny:'S', dark:'D', golden:'G' };
+          raritySelect.value = map[value] ?? '';
+        }
+        applyAllFilters();
+      });
+      controls.appendChild(b);
+      return b;
+    });
+    function updateRarityButtons() {
+      for (const b of rarityButtons) {
+        b.setAttribute('aria-pressed', String(b.dataset.value === currentRarity));
+      }
+    }
+    updateRarityButtons();
+
+    const sep = document.createElement('div');
+    sep.className = 'tm-sep';
+    controls.appendChild(sep);
+
+    let currentGroup = sessionStorage.getItem(cacheKeyG) || 'none';
+
+    const btnUnknown = document.createElement('button');
+    btnUnknown.type = 'button';
+    btnUnknown.className = 'tm-btn';
+    btnUnknown.textContent = 'Show (?)';
+    btnUnknown.title = 'Show only Pokémon with the "(?)" gender marker.';
+    btnUnknown.addEventListener('click', () => setGroup('unknown'));
+
+    const btnGenderless = document.createElement('button');
+    btnGenderless.type = 'button';
+    btnGenderless.className = 'tm-btn';
+    btnGenderless.textContent = 'Show Genderless';
+    btnGenderless.title = 'Show only Pokémon with no ♂/♀/(?) symbol (truly genderless species).';
+    btnGenderless.addEventListener('click', () => setGroup('genderless'));
+
+    const btnLegend = document.createElement('button');
+    btnLegend.type = 'button';
+    btnLegend.className = 'tm-btn';
+    btnLegend.textContent = 'Show Legends';
+    btnLegend.title = 'Show only the listed Legendaries/Ultra Beasts/Mythicals (any form).';
+    btnLegend.addEventListener('click', () => setGroup('legend'));
+
+    const btnReset = document.createElement('button');
+    btnReset.type = 'button';
+    btnReset.className = 'tm-btn';
+    btnReset.textContent = 'Show All';
+    btnReset.title = 'Clear group filter and show all (subject to search/rarity).';
+    btnReset.addEventListener('click', () => setGroup('none'));
+
+    controls.append(btnUnknown, btnGenderless, btnLegend, btnReset);
+
+    function setGroup(mode) {
+      currentGroup = mode;
+      sessionStorage.setItem(cacheKeyG, currentGroup);
+      updateGroupButtons();
+      applyAllFilters();
+    }
+    function updateGroupButtons() {
+      btnUnknown.setAttribute('aria-pressed', String(currentGroup === 'unknown'));
+      btnGenderless.setAttribute('aria-pressed', String(currentGroup === 'genderless'));
+      btnLegend.setAttribute('aria-pressed', String(currentGroup === 'legend'));
+      btnReset.setAttribute('aria-pressed', String(currentGroup === 'none'));
+    }
+    updateGroupButtons();
+
+    function rarityOK(item) {
+      if (currentRarity === 'all') return true;
+      if (currentRarity === 'normal') return item.type === 'normal';
+      return item.type === currentRarity;
+    }
+    function groupOK(item) {
+      if (currentGroup === 'none') return true;
+      if (currentGroup === 'unknown')    return item.gender === 'unknown';
+      if (currentGroup === 'genderless') return item.gender === 'genderless';
+      if (currentGroup === 'legend')     return item.isLegend;
+      return true;
+    }
+
+    function applyAllFilters() {
+      const q = (input.value || '').toLowerCase().trim();
+      const terms = q ? q.split(/\s+/).filter(Boolean) : [];
+
+      let shown = 0;
+      for (const it of dataset) {
+        const textOK = !terms.length || terms.every(t => it.q.includes(t));
+        const pass = textOK && rarityOK(it) && groupOK(it);
+        if (pass) { it.el.classList.remove('tm-prof-hide'); shown++; }
+        else { it.el.classList.add('tm-prof-hide'); }
+      }
+
+      countEl.textContent =
+        (terms.length || currentRarity !== 'all' || currentGroup !== 'none')
+          ? `Showing ${shown} of ${dataset.length}`
+          : `Showing all (${dataset.length})`;
+    }
+
+    const savedQ = sessionStorage.getItem(cacheKeyQ) || '';
+    input.value = savedQ;
+
+    applyAllFilters();
+    updateRarityButtons();
+    updateGroupButtons();
+
+    input.addEventListener('input', () => {
+      sessionStorage.setItem(cacheKeyQ, input.value);
+      applyAllFilters();
+    });
+    clearBt.addEventListener('click', () => {
+      input.value = '';
+      sessionStorage.setItem(cacheKeyQ, '');
+      applyAllFilters();
+      input.focus();
+    });
+  }
+
+  /* =====================================================================
+   * MODULE: Trade Interest — Sort + Quick Select  — trade_interest.php
+   * ===================================================================== */
+  function moduleTradeInterest() {
+    const wait = setInterval(() => {
+      const yesRadio = document.querySelector('input[type="radio"][value="y" i]');
+      if (yesRadio) {
+        clearInterval(wait);
+        init();
+      }
+    }, 200);
+
+    function init() {
+      const table = findMainTable();
+      if (!table) return;
+      const cols = detectColumns(table);
+      const controls = buildControls(table, cols);
+      table.parentNode.insertBefore(controls, table);
+      console.debug('[TPPC Sort] Detected columns:', cols);
+    }
+
+    function findMainTable() {
+      let best = { el: null, count: 0 };
+      document.querySelectorAll('table').forEach(t => {
+        const c = t.querySelectorAll('input[type="radio"][value="y" i]').length;
+        if (c > best.count) best = { el: t, count: c };
+      });
+      return best.el;
+    }
+
+    function getDataRows(table) {
+      const scope = table.tBodies.length ? table.tBodies[0] : table;
+      return Array.from(scope.querySelectorAll('tr')).filter(tr => {
+        const tds = tr.querySelectorAll('td').length;
+        const hasRadio = tr.querySelector('input[type="radio"]');
+        return tds > 0 && hasRadio;
+      });
+    }
+
+    function detectColumns(table) {
+      const rows = getDataRows(table);
+      const lookAt = rows.slice(0, 60);
+      const maxCols = lookAt.reduce((m, r) => Math.max(m, r.cells.length), 0);
+
+      const radioCols = new Set();
+      for (let r of lookAt) {
+        for (let i = 0; i < r.cells.length; i++) {
+          if (r.cells[i].querySelector('input[type="radio"]')) radioCols.add(i);
+        }
+      }
+
+      const stats = Array.from({ length: maxCols }, () => ({
+        numericHits: 0, numericSum: 0, alphaChars: 0, anchors: 0, samples: 0,
+      }));
+
+      const numFrom = s => {
+        const m = (s || '').replace(/[, ]+/g, '').match(/-?\d+/);
+        return m ? parseInt(m[0], 10) : NaN;
+      };
+
+      lookAt.forEach(r => {
+        for (let i = 0; i < r.cells.length; i++) {
+          const cell = r.cells[i];
+          const text = cell.textContent.trim();
+          stats[i].samples++;
+          const n = numFrom(text);
+          if (!isNaN(n)) {
+            stats[i].numericHits++;
+            stats[i].numericSum += Math.abs(n);
+          }
+          const letters = (text.match(/[A-Za-z]/g) || []).length;
+          stats[i].alphaChars += letters;
+          if (cell.querySelector('a')) stats[i].anchors++;
+        }
+      });
+
+      const candidates = [...Array(maxCols).keys()].filter(i => !radioCols.has(i));
+
+      let levelIndex = -1;
+      let bestScore = -Infinity;
+      for (const i of candidates) {
+        const s = stats[i];
+        const numericRatio = s.samples ? s.numericHits / s.samples : 0;
+        const score = numericRatio * 1000 + s.numericSum / 1000 - s.alphaChars;
+        if (score > bestScore) { bestScore = score; levelIndex = i; }
+      }
+
+      let nameIndex = -1;
+      bestScore = -Infinity;
+      for (const i of candidates) {
+        if (i === levelIndex) continue;
+        const s = stats[i];
+        const score = s.alphaChars + s.anchors * 200;
+        if (score > bestScore) { bestScore = score; nameIndex = i; }
+      }
+
+      return { levelIndex, nameIndex, radioCols: [...radioCols] };
+    }
+
+    function buildControls(table, cols) {
+      const bar = document.createElement('div');
+      bar.style.margin = '10px 0';
+      bar.style.display = 'flex';
+      bar.style.flexWrap = 'wrap';
+      bar.style.gap = '8px';
+      bar.style.fontSize = '12px';
+
+      const btn = (label, handler) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        b.style.padding = '3px 8px';
+        b.style.cursor = 'pointer';
+        b.addEventListener('click', handler);
+        return b;
+      };
+
+      let levelAsc = true;
+      let nameAsc = true;
+
+      bar.appendChild(btn('Sort by Level ▲/▼', () => {
+        sortByColumn(table, cols.levelIndex, levelAsc ? 'asc' : 'desc', 'num');
+        levelAsc = !levelAsc;
+      }));
+
+      bar.appendChild(btn('Sort by Name ▲/▼', () => {
+        sortByColumn(table, cols.nameIndex, nameAsc ? 'asc' : 'desc', 'text');
+        nameAsc = !nameAsc;
+      }));
+
+      bar.appendChild(btn('Select All: Yes', () => bulkSelect(table, 'y')));
+      bar.appendChild(btn('Select All: No', () => bulkSelect(table, 'n')));
+      bar.appendChild(btn('Select All: Undecided', () => bulkSelect(table, 'u')));
+
+      return bar;
+    }
+
+    function sortByColumn(table, colIndex, order, type) {
+      if (colIndex == null || colIndex < 0) {
+        console.warn('[TPPC Sort] Column index not detected.');
+        return;
+      }
+      const scope = table.tBodies.length ? table.tBodies[0] : table;
+      const rows = getDataRows(table);
+
+      const decorated = rows.map((r, i) => {
+        let val = '';
+        if (r.cells[colIndex]) val = r.cells[colIndex].textContent.trim();
+        if (type === 'num') {
+          const n = parseInt((val || '').replace(/[^\d-]+/g, ''), 10);
+          val = isNaN(n) ? -Infinity : n;
+        } else {
+          val = (val || '').toLowerCase();
+        }
+        return { r, i, val };
+      });
+
+      const sign = order === 'asc' ? 1 : -1;
+      decorated.sort((a, b) => {
+        if (a.val < b.val) return -1 * sign;
+        if (a.val > b.val) return 1 * sign;
+        return a.i - b.i;
+      });
+
+      decorated.forEach(d => scope.appendChild(d.r));
+    }
+
+    function bulkSelect(table, targetVal) {
+      const lowerVal = String(targetVal).toLowerCase();
+      getDataRows(table).forEach(row => {
+        let radio = row.querySelector(`input[type="radio"][value="${lowerVal}" i]`);
+        if (!radio) {
+          const map = {
+            y: ['y', 'Y', '1', 'yes'],
+            n: ['n', 'N', '0', 'no'],
+            u: ['u', 'U', '2', 'undecided', ''],
+          };
+          const candidates = map[lowerVal] || [lowerVal];
+          for (const v of candidates) {
+            radio = row.querySelector(`input[type="radio"][value="${v}"]`);
+            if (radio) break;
+          }
+          if (!radio) {
+            const all = row.querySelectorAll('input[type="radio"]');
+            if (all.length >= 3) {
+              radio = all[lowerVal === 'n' ? 0 : lowerVal === 'y' ? 1 : 2] || null;
+            }
+          }
+        }
+        if (radio) {
+          radio.checked = true;
+          radio.dispatchEvent(new Event('input', { bubbles: true }));
+          radio.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      });
+    }
+  }
+
+  /* =====================================================================
+   * MODULE: Rarity — Quick Search (centered compact input)  — rarity.html
+   * ===================================================================== */
+  function moduleRaritySearch() {
+    const $  = (sel, root = document) => root.querySelector(sel);
+    const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+    const debounce = (fn, ms = 120) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+
+    function collectTables() {
+      const tables = $$('table').filter(t => t.querySelectorAll('tr').length > 2);
+      const metas  = [];
+
+      for (const table of tables) {
+        const headerRow = table.querySelector('thead tr') || table.querySelector('tr');
+        if (!headerRow) continue;
+
+        const headers = [...headerRow.children].map(td => (td.textContent || '').trim().toLowerCase());
+        let bodyRows = [...table.querySelectorAll('tbody tr')];
+        if (!bodyRows.length) {
+          const all = [...table.querySelectorAll('tr')];
+          bodyRows = all.slice(1);
+        }
+
+        const rarityIdx = headers.findIndex(h => /rarity/i.test(h));
+        const rows = bodyRows
+          .filter(tr => tr.querySelectorAll('td').length)
+          .map(tr => {
+            const tds = [...tr.querySelectorAll('td')];
+            return {
+              tr, tds,
+              text: tr.textContent.toLowerCase(),
+              rarity: rarityIdx >= 0 ? (tds[rarityIdx]?.textContent || '').trim().toLowerCase() : ''
+            };
+          });
+
+        metas.push({ table, headerRow, rarityIdx, rows, headers });
+      }
+      return metas;
+    }
+
+    function injectStyles() {
+      if ($('#tm-rarity-css')) return;
+      const s = document.createElement('style');
+      s.id = 'tm-rarity-css';
+      s.textContent = `
+        #tm-rarity-toolbar{
+          position: sticky; top: 0; z-index: 10;
+          display: flex; align-items: center; justify-content: center;
+          padding: 10px 12px; margin: 8px 0 12px;
+          background: #fff; border: 1px solid #e8e8e8; border-radius: 8px;
+          box-shadow: 0 1px 0 rgba(0,0,0,.03);
+          font: 14px/1.2 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        }
+        #tm-controls{ display: flex; gap: 8px; align-items: center; }
+        #tmq{
+          flex: 0 0 260px; width: 260px; min-width: 220px;
+          padding: 8px 10px; border: 1px solid #cfcfcf; border-radius: 8px;
+        }
+        #tmr, #tmopt{ padding: 7px 8px; border: 1px solid #cfcfcf; border-radius: 8px; background: #f8f8f8; }
+        #tm-count{ position: absolute; right: 12px; top: 50%; transform: translateY(-50%); font-weight: 600; }
+        .tm-hidden{ display: none !important; }
+      `;
+      document.head.appendChild(s);
+    }
+
+    function buildToolbar(targetBeforeNode, rarityValues) {
+      const bar = document.createElement('div');
+      bar.id = 'tm-rarity-toolbar';
+
+      const controls = document.createElement('div');
+      controls.id = 'tm-controls';
+
+      const input = document.createElement('input');
+      input.type = 'search';
+      input.id = 'tmq';
+      input.placeholder = '';
+
+      const select = document.createElement('select');
+      select.id = 'tmr';
+      if (rarityValues.length) {
+        const optAny = document.createElement('option');
+        optAny.value = '';
+        optAny.textContent = 'Any rarity';
+        select.appendChild(optAny);
+        for (const val of rarityValues) {
+          const o = document.createElement('option');
+          o.value = val;
+          o.textContent = val;
+          select.appendChild(o);
+        }
+      } else {
+        select.style.display = 'none';
+      }
+
+      const reset = document.createElement('button');
+      reset.id = 'tmopt';
+      reset.textContent = 'Reset';
+
+      const count = document.createElement('span');
+      count.id = 'tm-count';
+      count.textContent = '…';
+
+      controls.appendChild(input);
+      controls.appendChild(select);
+      controls.appendChild(reset);
+
+      bar.appendChild(controls);
+      bar.appendChild(count);
+
+      targetBeforeNode.parentNode.insertBefore(bar, targetBeforeNode);
+      return { input, select, count, reset };
+    }
+
+    function parseQuery(q) {
+      const terms = [];
+      const neg   = [];
+      const re = /"([^"]+)"|'([^']+)'|(\S+)/g;
+      let m;
+      while ((m = re.exec(q)) !== null) {
+        let token = (m[1] || m[2] || m[3] || '').trim().toLowerCase();
+        if (!token) continue;
+        if (token.startsWith('-') && token.length > 1) neg.push(token.slice(1));
+        else terms.push(token);
+      }
+      return { terms, neg };
+    }
+
+    function makeFilterFn(q, rarityVal) {
+      const { terms, neg } = parseQuery(q);
+      const needRarity = rarityVal && rarityVal.trim().toLowerCase();
+
+      return (row, meta) => {
+        if (needRarity && meta.rarityIdx >= 0) {
+          if ((row.rarity || '') !== needRarity) return false;
+        }
+        const text = row.text;
+        for (const t of terms) { if (!text.includes(t)) return false; }
+        for (const n of neg)   { if (text.includes(n))  return false; }
+        return true;
+      };
+    }
+
+    let applyFilter = () => {};
+    function init() {
+      injectStyles();
+
+      const metas = collectTables();
+      if (!metas.length) return;
+
+      const firstTable = metas[0].table;
+
+      const raritySet = new Set();
+      metas.forEach(m => {
+        if (m.rarityIdx >= 0) {
+          m.rows.forEach(r => { if (r.rarity) raritySet.add(r.rarity); });
+        }
+      });
+      const rarityValues = Array.from(raritySet).sort((a, b) => a.localeCompare(b));
+
+      const { input, select, count, reset } = buildToolbar(firstTable, rarityValues);
+
+      applyFilter = () => {
+        const q = input.value.trim().toLowerCase();
+        const rarityVal = (select.value || '').toLowerCase();
+        const matchRow = makeFilterFn(q, rarityVal);
+
+        let total = 0;
+        let shown = 0;
+
+        metas.forEach(meta => {
+          meta.rows.forEach(row => {
+            total++;
+            const ok = matchRow(row, meta);
+            row.tr.classList.toggle('tm-hidden', !ok);
+            if (ok) shown++;
+          });
+        });
+
+        count.textContent = `Showing ${shown.toLocaleString()} of ${total.toLocaleString()}`;
+
+        const params = new URLSearchParams(location.search);
+        q ? params.set('q', input.value.trim()) : params.delete('q');
+        rarityVal ? params.set('rarity', select.value) : params.delete('rarity');
+        const newUrl = `${location.pathname}${params.toString() ? '?' + params.toString() : ''}${location.hash || ''}`;
+        history.replaceState(null, '', newUrl);
+      };
+
+      const params = new URLSearchParams(location.search);
+      if (params.has('q')) input.value = params.get('q');
+      if (params.has('rarity') && rarityValues.includes(params.get('rarity').toLowerCase())) {
+        select.value = params.get('rarity');
+      }
+
+      input.addEventListener('input', debounce(applyFilter, 80));
+      select.addEventListener('change', applyFilter);
+      reset.addEventListener('click', () => {
+        input.value = '';
+        if (select) select.value = '';
+        applyFilter();
+        input.focus();
+      });
+
+      window.addEventListener('keydown', (e) => {
+        if (e.key === '/' && !/input|textarea|select/i.test(document.activeElement.tagName)) {
+          e.preventDefault(); input.focus(); input.select();
+        }
+        if (e.key === 'Escape' && document.activeElement === input) {
+          input.value = ''; applyFilter();
+        }
+      });
+
+      applyFilter();
+    }
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', init);
+    } else {
+      init();
+    }
+  }
+
+
+  /* =====================================================================
+   * MODULE: Team Presets (named, localStorage)  — change_roster.php
+   * ===================================================================== */
+  function modulePresets() {
+  // ---- Storage Schema ----
+  // v3: { version:3, presets: [ { name, team:[slot|null x6] }, ... ] }
+  var KEY_V3 = "team_presets_v3";
+  var KEY_V2 = "team_presets_v2";
+  var LEGACY_KEY = "team_presets";
+  var SCHEMA_VERSION = 3;
+  var MAX_SLOTS = 6;
+
+  var presets = [];
+  var clearblock = document.querySelector("#inner > .cb");
+
+  init().catch(function (e) { console.error(e); });
+
+  async function init() {
+    await migrateFromGM();          // one-time import of old GM presets
+    var data = loadPresetsV3();     // localStorage from here on
+    presets = (data && data.presets) ? data.presets : [];
+    injectUI();
+  }
+
+  // ---------------- localStorage helpers ----------------
+  function storeGet(key, def) {
+    try {
+      var v = localStorage.getItem(key);
+      return (v === null || v === undefined) ? def : v;
+    } catch (e) { return def; }
+  }
+  function storeSet(key, value) {
+    try { localStorage.setItem(key, value); return true; }
+    catch (e) { console.error("[presets] localStorage write failed", e); return false; }
+  }
+
+  // ---------------- one-time GM -> localStorage import ----------------
+  async function migrateFromGM() {
+    // Only import if localStorage has no v3 yet
+    try { if (localStorage.getItem(KEY_V3)) return; } catch (e) { return; }
+    if (typeof GM === "undefined" || !GM || typeof GM.getValue !== "function") return;
+    try {
+      var keys = [KEY_V3, KEY_V2, LEGACY_KEY];
+      for (var i = 0; i < keys.length; i++) {
+        var v = await GM.getValue(keys[i], null);
+        if (v != null && v !== "") {
+          storeSet(keys[i], (typeof v === "string") ? v : JSON.stringify(v));
+        }
+      }
+      console.log("[presets] imported existing presets from GM storage into localStorage.");
+    } catch (e) {
+      console.warn("[presets] GM import skipped:", e);
+    }
+  }
+
+  // ---------------- Storage (localStorage) ----------------
+  function loadPresetsV3() {
+    var v3 = storeGet(KEY_V3, null);
+    if (v3) {
+      try {
+        var parsed = JSON.parse(v3);
+        if (parsed && parsed.version === 3 && Array.isArray(parsed.presets)) {
+          parsed.presets = parsed.presets.map(ensurePresetShape);
+          return parsed;
+        }
+      } catch (e) {}
+    }
+
+    var v2 = storeGet(KEY_V2, null);
+    if (v2) {
+      try {
+        var parsed2 = JSON.parse(v2);
+        if (parsed2 && parsed2.version === 2 && Array.isArray(parsed2.presets)) {
+          var migrated = {
+            version: 3,
+            presets: parsed2.presets.map(function (team, i) {
+              return { name: defaultPresetName(i), team: normalizeTeamToSix(team) };
+            })
+          };
+          storeSet(KEY_V3, JSON.stringify(migrated));
+          return migrated;
+        }
+      } catch (e) {}
+    }
+
+    var migratedLegacyV2 = migrateLegacyToV2();
+    if (migratedLegacyV2) {
+      var migratedV3 = {
+        version: 3,
+        presets: migratedLegacyV2.presets.map(function (team, i) {
+          return { name: defaultPresetName(i), team: normalizeTeamToSix(team) };
+        })
+      };
+      storeSet(KEY_V3, JSON.stringify(migratedV3));
+      return migratedV3;
+    }
+
+    return { version: 3, presets: [] };
+  }
+
+  function ensurePresetShape(p) {
+    var name = (p && typeof p.name === "string" && p.name.trim()) ? p.name.trim() : "Preset";
+    var team = Array.isArray(p && p.team) ? normalizeTeamToSix(p.team) : normalizeTeamToSix([]);
+    return { name: name, team: team };
+  }
+
+  function savePresetsV3(presetArray) {
+    var payload = { version: 3, presets: presetArray.map(ensurePresetShape) };
+    storeSet(KEY_V3, JSON.stringify(payload));
+  }
+
+  function migrateLegacyToV2() {
+    var s = storeGet(LEGACY_KEY, "");
+    if (!s) return null;
+
+    var value_sep = "_";
+    var poke_sep = ",";
+    var team_sep = "^";
+
+    var teams = s.split(team_sep).filter(function (chunk) { return chunk.trim().length > 0; });
+    var out = [];
+
+    for (var ti = 0; ti < teams.length; ti++) {
+      var mons = teams[ti].split(poke_sep).filter(function (x) { return x.trim().length > 0; });
+      var team = [];
+      for (var mi = 0; mi < mons.length; mi++) {
+        var parts = mons[mi].split(value_sep);
+        if (parts.length < 4) continue;
+        team.push(safeMonObj({ id: parts[0], name: parts[1], level: parts[2], image: parts[3] }));
+      }
+      out.push(normalizeTeamToSix(team));
+    }
+    return { version: 2, presets: out };
+  }
+
+  function safeMonObj(o) {
+    return {
+      id: String(o.id || "").trim(),
+      name: String(o.name || "").trim(),
+      level: String(o.level || "").trim(),
+      image: String(o.image || "").trim()
+    };
+  }
+
+  function normalizeTeamToSix(teamArr) {
+    var arr = Array.isArray(teamArr) ? teamArr.slice(0, MAX_SLOTS) : [];
+    while (arr.length < MAX_SLOTS) arr.push(null);
+    return arr.map(function (mon) {
+      if (!mon || !mon.id) return null;
+      return safeMonObj(mon);
+    });
+  }
+
+  function defaultPresetName(index) { return "Preset " + (index + 1); }
+
+  function timestampNameSuffix() {
+    var d = new Date();
+    var pad = function (n) { return (n < 10 ? "0" : "") + n; };
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+
+  // ---------------- Team parsing (works on live page OR a fetched doc) ----------------
+  function getCurrentTeam() { return parseTeamFrom(document); }
+
+  function parseTeamFrom(root) {
+    var lis = root.querySelectorAll("#leftR > ul > li");
+    var team = [];
+    for (var i = 0; i < Math.min(lis.length, MAX_SLOTS); i++) {
+      var li = lis[i];
+
+      // ID — read literal href and resolve against origin (robust on parsed docs)
+      var id = "";
+      var idLink = li.querySelector(".sl a[href*='id=']");
+      if (idLink) {
+        try {
+          var href = idLink.getAttribute("href") || "";
+          var u = new URL(href, location.origin);
+          id = u.searchParams.get("id") || "";
+        } catch (e) {}
+      }
+
+      // Name + image code
+      var name = "";
+      var image = "";
+      var div = li.querySelector("div[title]");
+      if (div) {
+        name = div.getAttribute("title") || "";
+        var style = div.getAttribute("style") || "";
+        var mImg = style.match(/\/([A-Za-z0-9_-]+)\.gif/i);
+        if (mImg) image = mImg[1];
+      }
+
+      // Level — multiple strategies
+      var level = "";
+      var p = li.querySelector("p");
+      if (p) {
+        var html = p.innerHTML || "";
+        var m = html.match(/Level:\s*([0-9][0-9,]*)/i);
+        if (m && m[1]) level = m[1].replace(/,/g, "");
+        if (!level) {
+          var t = p.textContent || "";
+          var m2 = t.match(/Level:\s*([0-9][0-9,]*)/i);
+          if (m2 && m2[1]) level = m2[1].replace(/,/g, "");
+        }
+        if (!level) {
+          var spans = p.querySelectorAll("span, b, strong");
+          for (var sIdx = 0; sIdx < spans.length; sIdx++) {
+            var txt = spans[sIdx].textContent || "";
+            if (/^\s*\d+\s*$/.test(txt)) { level = txt.trim(); break; }
+          }
+        }
+      }
+
+      team.push(id ? safeMonObj({ id: id, name: name, level: level, image: image }) : null);
+    }
+    return normalizeTeamToSix(team);
+  }
+
+  // ---------------- Network ----------------
+  // Success = the slot actually holds monId afterward (banner-independent).
+  // Returns the parsed roster from the response so callers can stay in sync.
+  async function changeRoster(slotIndex1Based, monId) {
+    var url = "https://www.tppcrpg.net/change_roster.php?Slot=" + slotIndex1Based + "&id=" + encodeURIComponent(monId);
+    var res = await fetch(url, { credentials: "same-origin" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    var text = await res.text();
+
+    var doc = new DOMParser().parseFromString(text, "text/html");
+    var team = parseTeamFrom(doc);
+    var got = team[slotIndex1Based - 1];
+    if (!got || String(got.id) !== String(monId)) {
+      throw new Error("slot " + slotIndex1Based + " not set (Pokémon unavailable or server rejected)");
+    }
+    return team;
+  }
+
+  // Apply full preset one slot at a time; keep `current` in sync from each response.
+  async function applyPresetSequential(team, onStatus) {
+    var current = getCurrentTeam();
+    for (var i = 0; i < MAX_SLOTS; i++) {
+      var target = team[i];
+      var cur = current[i];
+      if (!target || !target.id) continue; // we don't clear slots
+      if (cur && String(cur.id) === String(target.id)) {
+        if (onStatus) onStatus(i, "skip");
+        continue;
+      }
+      try {
+        if (onStatus) onStatus(i, "updating");
+        var updated = await changeRoster(i + 1, target.id);
+        if (updated) current = updated; // accurate picture -> no redundant moves
+        if (onStatus) onStatus(i, "ok");
+      } catch (e) {
+        if (onStatus) onStatus(i, "fail", e);
+      }
+    }
+  }
+
+  // ---------------- UI ----------------
+  function injectUI() {
+    var html = ""
+      + "<br><br>"
+      + "<style>"
+      + "#presets_container table{background:#F3F0E9;border:1px solid #ccc;}"
+      + "#presets_container td{min-width:150px;min-height:150px;text-align:center;vertical-align:middle;}"
+      + "#presets_container td div{background-repeat:no-repeat;background-position:center center;width:150px;height:150px;}"
+      + "#presets_container td:not(:last-child){border-right:1px solid #ccc;}"
+      + ".preset-status{font-size:12px;margin-top:6px;min-height:16px;}"
+      + ".slot-buttons button{margin:1px;}"
+      + ".preset-name{font-weight:bold; margin-bottom:6px;}"
+      + "</style>"
+      + '<h3 style="background:#f3f0e9;border:1px solid #ccc;padding:5px;">'
+      + 'Roster Presets<br>'
+      + '<button type="button" id="btn-save-preset">Save current roster as preset</button>'
+      + "</h3>"
+      + '<div id="presets_container">' + renderPresets() + "</div>"
+      + "<br><br><br>";
+
+    if (clearblock) {
+      clearblock.insertAdjacentHTML("afterend", html);
+    } else {
+      // Fallback so the box still appears if the .cb anchor is missing
+      var host = document.querySelector("#inner") || document.body;
+      host.insertAdjacentHTML("beforeend", html);
+    }
+
+    var btnSave = document.getElementById("btn-save-preset");
+    if (btnSave) btnSave.addEventListener("click", onSavePresetClick);
+    var container = document.getElementById("presets_container");
+    if (container) container.addEventListener("click", onPresetsClick);
+  }
+
+  function renderPresets() {
+    if (!presets.length) return '<div style="padding:8px;color:#666;">No presets saved yet.</div>';
+    var out = "";
+    for (var idx = 0; idx < presets.length; idx++) {
+      var team = presets[idx].team;
+      out += '<table cellspacing="0" style="width:auto; margin-bottom:10px;"><tr>';
+      out += '<td style="min-width:auto;">'
+        + '<div class="preset-name" title="' + escapeHtml(presets[idx].name) + '">' + escapeHtml(presets[idx].name) + '</div>'
+        + '<button type="button" class="preset-use" data-index="' + idx + '">Use</button><br>'
+        + '<button type="button" class="preset-rename" data-index="' + idx + '">Rename</button><br>'
+        + '<div class="preset-status" id="status-' + idx + '"></div>'
+        + '</td>';
+      for (var i = 0; i < team.length; i++) out += renderMonCell(team[i], idx, i);
+      out += '<td style="min-width:auto;">'
+        + '<button type="button" class="preset-delete" data-index="' + idx + '">Delete</button>'
+        + '</td>';
+      out += "</tr></table>";
+    }
+    return out;
+  }
+
+  function renderMonCell(mon, presetIdx, monIdx) {
+    if (!mon) {
+      return '<td class="pokemon" data-preset-index="' + presetIdx + '" data-pokemon-index="' + monIdx + '">'
+        + '<div style="display:flex;align-items:center;justify-content:center;width:150px;height:150px;">(empty)</div>'
+        + '<div class="slot-buttons">'
+        + [1, 2, 3, 4, 5, 6].map(function (n) { return '<button class="preset-load-single" data-slot="' + n + '" data-preset-index="' + presetIdx + '" data-pokemon-index="' + monIdx + '" disabled>' + n + '</button>'; }).join("")
+        + '</div></td>';
+    }
+    var img = 'https://graphics.tppcrpg.net/xy/normal/' + encodeURIComponent(mon.image) + '.gif';
+    return '<td class="pokemon" title="' + escapeHtml(mon.name) + ' - ' + escapeHtml(mon.id) + '" data-preset-index="' + presetIdx + '" data-pokemon-index="' + monIdx + '">'
+      + '<div style="background-image:url(\'' + img + '\');" aria-label="' + escapeHtml(mon.name) + '"></div>'
+      + 'Level: ' + escapeHtml(mon.level || "") + '<br>'
+      + '<div class="slot-buttons">'
+      + [1, 2, 3, 4, 5, 6].map(function (n) { return '<button class="preset-load-single" data-slot="' + n + '" data-preset-index="' + presetIdx + '" data-pokemon-index="' + monIdx + '">' + n + '</button>'; }).join("")
+      + '</div></td>';
+  }
+
+  function escapeHtml(s) {
+    return String(s || "").replace(/[&<>"']/g, function (m) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]; });
+  }
+
+  // ---------------- Events ----------------
+  function onSavePresetClick(e) {
+    var btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      var current = getCurrentTeam();
+      var allEmpty = true;
+      for (var i = 0; i < current.length; i++) { if (current[i] && current[i].id) { allEmpty = false; break; } }
+      if (allEmpty) {
+        alert("Couldn't detect your roster. Try reloading the page first.");
+        return;
+      }
+
+      var defaultName = "Preset " + (presets.length + 1) + " – " + timestampNameSuffix();
+      var name = prompt("Name this preset:", defaultName);
+      if (name === null) return;
+      name = name.trim() || defaultName;
+
+      presets.push({ name: name, team: current });
+      savePresetsV3(presets);
+
+      var container = document.getElementById("presets_container");
+      if (container) container.innerHTML = renderPresets();
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function onPresetsClick(e) {
+    var t = e.target;
+    if (!t || !t.classList) return;
+
+    if (t.classList.contains("preset-use")) {
+      usePreset(Number(t.getAttribute("data-index"))).catch(function (err) { console.error(err); });
+    } else if (t.classList.contains("preset-delete")) {
+      deletePreset(Number(t.getAttribute("data-index")));
+    } else if (t.classList.contains("preset-rename")) {
+      renamePreset(Number(t.getAttribute("data-index")));
+    } else if (t.classList.contains("preset-load-single")) {
+      var presetIdx = Number(t.getAttribute("data-preset-index"));
+      var monIdx = Number(t.getAttribute("data-pokemon-index"));
+      var slot = Number(t.getAttribute("data-slot"));
+      loadSingleMon(presetIdx, monIdx, slot, t).catch(function (err) { console.error(err); });
+    }
+  }
+
+  async function usePreset(index) {
+    var status = document.getElementById("status-" + index);
+    var buttons = document.querySelectorAll("#presets_container button");
+    for (var i = 0; i < buttons.length; i++) buttons[i].disabled = true;
+    if (status) status.textContent = "Applying preset…";
+
+    try {
+      var preset = presets[index];
+      var team = preset ? preset.team : [];
+      var failures = 0;
+      await applyPresetSequential(team, function (i, state, err) {
+        if (state === "fail") {
+          failures++;
+          if (status) status.textContent = "Slot " + (i + 1) + " skipped: " + ((err && err.message) || "unavailable");
+        }
+      });
+      window.location.href = "https://www.tppcrpg.net/change_roster.php";
+    } catch (e) {
+      if (status) status.textContent = "Preset failed: " + (e.message || e);
+      for (var j = 0; j < buttons.length; j++) buttons[j].disabled = false;
+    }
+  }
+
+  function deletePreset(index) {
+    var delBtns = document.querySelectorAll(".preset-delete");
+    for (var i = 0; i < delBtns.length; i++) { delBtns[i].disabled = true; delBtns[i].textContent = "Please wait"; }
+
+    presets.splice(index, 1);
+    savePresetsV3(presets);
+
+    var container = document.getElementById("presets_container");
+    if (container) container.innerHTML = renderPresets();
+
+    setTimeout(function () {
+      var btns = document.querySelectorAll(".preset-delete");
+      for (var k = 0; k < btns.length; k++) { btns[k].disabled = false; btns[k].textContent = "Delete"; }
+    }, 300);
+  }
+
+  function renamePreset(index) {
+    var p = presets[index];
+    if (!p) return;
+    var newName = prompt("Rename preset:", p.name || ("Preset " + (index + 1)));
+    if (newName === null) return;
+    newName = newName.trim();
+    if (!newName) return;
+
+    p.name = newName;
+    savePresetsV3(presets);
+
+    var container = document.getElementById("presets_container");
+    if (container) container.innerHTML = renderPresets();
+  }
+
+  async function loadSingleMon(presetIdx, monIdx, slot, btn) {
+    var preset = presets[presetIdx];
+    var mon = (preset && preset.team && preset.team[monIdx]) ? preset.team[monIdx] : null;
+    if (!mon || !mon.id) return;
+
+    var original = btn.textContent;
+    btn.innerHTML = "<b>" + original + "</b>";
+    btn.disabled = true;
+
+    try {
+      await changeRoster(slot, mon.id);
+      var td = closestTD(btn);
+      if (td) td.style.outline = "2px solid #7cb342";
+    } catch (e) {
+      var td2 = closestTD(btn);
+      if (td2) {
+        td2.style.background = "#ffdddd";
+        var msg = document.createElement("div");
+        msg.style.color = "#b00020";
+        msg.style.fontSize = "12px";
+        msg.textContent = "Failed to load " + mon.name + " into slot " + slot;
+        td2.appendChild(msg);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function closestTD(el) {
+    while (el && el !== document.body) {
+      if (el.tagName && el.tagName.toLowerCase() === "td") return el;
+      el = el.parentNode;
+    }
+    return null;
+  }
+  }
+
+  /* =====================================================================
+   * MODULE: Roster Items (5 favs) + Moves (6 favs)  — configure_roster.php
+   * ===================================================================== */
+  function moduleRosterItemsMoves() {
+  'use strict';
+
+  // ---------------- Settings ----------------
+  const AUTO_CLICK_SET_ITEM = false;    // auto-press "Set Item!" after choosing in item popup
+  const AUTO_CLICK_SET_MOVE = false;    // auto-press "Set Move!" after choosing in move popup
+  const COMPACT_UI_DEFAULT  = true;     // compact one-line layout enabled by default
+
+  // --------------- Storage keys --------------
+  // Items
+  const LS_ITEM_FAVS   = 'tppc_item_favorites_v2';     // array of names (5 slots)
+  const LS_ITEM_INV    = 'tppc_inventory_names_v1';    // item names cached from #ItemA
+  const LS_FAV_LEGACY  = 'tppc_favorite_item_name_v1'; // legacy single favorite (migrates to Fav1)
+
+  // Moves
+  const LS_MOVE_FAVS   = 'tppc_move_favorites_v1';     // array of { id, name } (6 slots)
+  const LS_MOVE_LIST   = 'tppc_moves_list_v1';         // array of { id, name } cached from #MoveA
+
+  // ---------------- Utilities ----------------
+  const sleep = (ms) => new Promise(res => setTimeout(res, ms));
+  const lc = (s) => (s || '').toLowerCase();
+  const uniq = (arr) => [...new Set(arr)];
+  const byId = (id) => document.getElementById(id);
+
+  function stripCopyMarkers(name) {
+    return (name || '')
+      .replace(/\s+#\d+.*$/i, '')        // drop " #123 ..."
+      .replace(/\s*\(a:.*?\)\s*$/i, '')  // drop "(a:...)" copies
+      .trim();
+  }
+
+  // ---------------- Items: favorites ----------------
+  function getItemFavsRaw() {
+    try { return JSON.parse(localStorage.getItem(LS_ITEM_FAVS) || '[]'); }
+    catch { return []; }
+  }
+  function getItemFavs() {
+    const a = getItemFavsRaw();
+    return [a[0] || '', a[1] || '', a[2] || '', a[3] || '', a[4] || ''];
+  }
+  function setItemFav(index0, name) {
+    const arr = getItemFavs();
+    arr[index0] = (name || '').trim();
+    localStorage.setItem(LS_ITEM_FAVS, JSON.stringify(arr));
+    refreshGlobalItemSelects();
+    refreshAllItemFavButtons();
+  }
+  function clearItemFav(index0) { setItemFav(index0, ''); }
+
+  // Items: migrate legacy single favorite -> Fav 1
+  (function migrateLegacyItemFav() {
+    const legacy = localStorage.getItem(LS_FAV_LEGACY);
+    if (legacy && !getItemFavsRaw().length) {
+      setItemFav(0, legacy);
+      localStorage.removeItem(LS_FAV_LEGACY);
+    }
+  })();
+
+  // Items: inventory cache (names from #ItemA)
+  function getItemInventoryNames() {
+    try { return JSON.parse(localStorage.getItem(LS_ITEM_INV) || '[]'); }
+    catch { return []; }
+  }
+  function setItemInventoryNames(names) {
+    localStorage.setItem(LS_ITEM_INV, JSON.stringify(uniq(names).sort()));
+    refreshGlobalItemSelects();
+  }
+  function captureItemsFromSelect(selectEl) {
+    const names = [];
+    for (const opt of selectEl.options) {
+      if (opt.value === '0') continue;
+      const base = stripCopyMarkers(opt.textContent || opt.innerText);
+      if (base) names.push(base);
+    }
+    if (names.length) setItemInventoryNames(names);
+  }
+
+  // ---------------- Moves: favorites ----------------
+  function getMoveFavsRaw() {
+    try { return JSON.parse(localStorage.getItem(LS_MOVE_FAVS) || '[]'); }
+    catch { return []; }
+  }
+  function getMoveFavs() {
+    const a = getMoveFavsRaw();
+    return [0,1,2,3,4,5].map(i => {
+      const v = a[i] || {};
+      return { id: (v.id ?? ''), name: (v.name ?? '') };
+    });
+  }
+  function setMoveFav(index0, id, name) {
+    const arr = getMoveFavs();
+    arr[index0] = { id: String(id || ''), name: String(name || '') };
+    localStorage.setItem(LS_MOVE_FAVS, JSON.stringify(arr));
+    refreshGlobalMoveSelects();
+    refreshMovePopupFavButtons();
+  }
+  function clearMoveFav(index0) { setMoveFav(index0, '', ''); }
+
+  // Moves: list cache from #MoveA (array of {id,name})
+  function getMoveList() {
+    try { return JSON.parse(localStorage.getItem(LS_MOVE_LIST) || '[]'); }
+    catch { return []; }
+  }
+  function setMoveList(list) {
+    const seen = new Set();
+    const out = [];
+    for (const m of list) {
+      if (!m || !m.id) continue;
+      const id = String(m.id);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push({ id, name: m.name || '' });
+    }
+    localStorage.setItem(LS_MOVE_LIST, JSON.stringify(out));
+    refreshGlobalMoveSelects();
+  }
+  function captureMovesFromSelect(selectEl) {
+    const list = [];
+    for (const opt of selectEl.options) {
+      const id = String(opt.value || '');
+      if (!id || id === '0') continue;
+      const name = (opt.textContent || opt.innerText || '').trim();
+      list.push({ id, name });
+    }
+    if (list.length) setMoveList(list);
+  }
+
+  // ---------------- DOM: roster ----------------
+  function rosterItemInputs() {
+    const inputs = Array.from(document.querySelectorAll('input[type="text"][id^="tItem_"][readonly]'));
+    return inputs.map(input => ({ li: input.closest('li'), itemInput: input }))
+                 .filter(x => x.li && x.itemInput);
+  }
+
+  // ---------------- DOM helpers ----------------
+  function makeBtn(label, cls, onClick) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = label;
+    b.className = cls;
+    Object.assign(b.style, {
+      padding: '4px 8px',
+      cursor: 'pointer',
+      border: '1px solid #aaa',
+      borderRadius: '6px',
+      background: '#f3f3f3',
+      fontSize: '12px'
+    });
+    b.addEventListener('click', onClick);
+    return b;
+  }
+
+  function insertAfterNote(el) {
+    const noteStrong = Array.from(document.querySelectorAll('strong'))
+      .find(s => s.textContent.trim().toLowerCase().startsWith('note:'));
+    if (noteStrong) {
+      (noteStrong.parentElement || noteStrong).insertAdjacentElement('afterend', el);
+    } else {
+      const fallback = document.body.querySelector('form[action="configure_roster.php"]') || document.body.firstElementChild || document.body;
+      (fallback.parentNode || document.body).insertBefore(el, fallback);
+    }
+  }
+
+  // ---------------- Global UI (Items: 5 favs) ----------------
+  function injectGlobalItemsPicker() {
+    if (document.querySelector('.tppc-global-quickitems-wrap')) return;
+
+    const wrap = document.createElement('div');
+    wrap.className = 'tppc-global-quickitems-wrap';
+    Object.assign(wrap.style, { display: 'flex', justifyContent: 'center', margin: '12px 0' });
+
+    const bar = document.createElement('div');
+    bar.className = 'tppc-global-quickitems';
+    Object.assign(bar.style, {
+      font: 'inherit', color: 'inherit', background: 'transparent',
+      border: '1px solid #ddd', borderRadius: '6px', padding: '8px',
+      display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '10px', fontSize: '12px'
+    });
+
+    const title = document.createElement('span');
+    title.textContent = 'Favorite items:';
+
+    const groups = [];
+    for (let i = 0; i < 5; i++) {
+      const g = document.createElement('div');
+      Object.assign(g.style, { display: 'inline-flex', alignItems: 'center', gap: '6px' });
+
+      const label = document.createElement('span');
+      label.textContent = `Fav ${i + 1}:`;
+
+      const sel = document.createElement('select');
+      sel.id = `tppc-fav-item-select-${i}`;
+      Object.assign(sel.style, { maxWidth: '220px', padding: '2px 4px', font: 'inherit' });
+
+      const setBtn = makeBtn('Set', 'tppc-fav-item-set', () => {
+        const name = sel.value || '';
+        if (!name) return;
+        setItemFav(i, name);
+        alert(`Favorite Item ${i + 1} set to: ${name}`);
+      });
+
+      const clrBtn = makeBtn('Clear', 'tppc-fav-item-clear', () => clearItemFav(i));
+
+      g.appendChild(label);
+      g.appendChild(sel);
+      g.appendChild(setBtn);
+      g.appendChild(clrBtn);
+      groups.push(g);
+    }
+
+    bar.appendChild(title);
+    groups.forEach(g => bar.appendChild(g));
+    wrap.appendChild(bar);
+    insertAfterNote(wrap);
+
+    refreshGlobalItemSelects();
+  }
+
+  function refreshGlobalItemSelects() {
+    const names = getItemInventoryNames();
+    for (let i = 0; i < 5; i++) {
+      const sel = byId(`tppc-fav-item-select-${i}`);
+      if (!sel) continue;
+      const fav = getItemFavs()[i];
+      sel.innerHTML = '';
+      const ph = document.createElement('option');
+      ph.value = '';
+      ph.textContent = names.length ? '— choose item —' : '— open any item popup to load —';
+      sel.appendChild(ph);
+      for (const n of names) {
+        const opt = document.createElement('option');
+        opt.value = n;
+        opt.textContent = n;
+        sel.appendChild(opt);
+      }
+      if (fav && Array.from(sel.options).some(o => o.value === fav)) sel.value = fav;
+    }
+  }
+
+  // ---------------- Global UI (Moves: 6 favs) ----------------
+  function injectGlobalMovesPicker() {
+    if (document.querySelector('.tppc-global-quickmoves-wrap')) return;
+
+    const wrap = document.createElement('div');
+    wrap.className = 'tppc-global-quickmoves-wrap';
+    Object.assign(wrap.style, { display: 'flex', justifyContent: 'center', margin: '8px 0 14px 0' });
+
+    const bar = document.createElement('div');
+    bar.className = 'tppc-global-quickmoves';
+    Object.assign(bar.style, {
+      font: 'inherit', color: 'inherit', background: 'transparent',
+      border: '1px solid #ddd', borderRadius: '6px', padding: '8px',
+      display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '10px', fontSize: '12px'
+    });
+
+    const title = document.createElement('span');
+    title.textContent = 'Favorite moves:';
+
+    const groups = [];
+    for (let i = 0; i < 6; i++) {
+      const g = document.createElement('div');
+      Object.assign(g.style, { display: 'inline-flex', alignItems: 'center', gap: '6px' });
+
+      const label = document.createElement('span');
+      label.textContent = `Fav ${i + 1}:`;
+
+      const sel = document.createElement('select');
+      sel.id = `tppc-fav-move-select-${i}`;
+      Object.assign(sel.style, { maxWidth: '240px', padding: '2px 4px', font: 'inherit' });
+
+      const setBtn = makeBtn('Set', 'tppc-fav-move-set', () => {
+        const val = sel.value || '';
+        if (!val) return;
+        const list = getMoveList();
+        const found = list.find(m => String(m.id) === String(val));
+        if (!found) return;
+        setMoveFav(i, found.id, found.name);
+        alert(`Favorite Move ${i + 1} set to: ${found.name}`);
+      });
+
+      const clrBtn = makeBtn('Clear', 'tppc-fav-move-clear', () => clearMoveFav(i));
+
+      g.appendChild(label);
+      g.appendChild(sel);
+      g.appendChild(setBtn);
+      g.appendChild(clrBtn);
+      groups.push(g);
+    }
+
+    bar.appendChild(title);
+    groups.forEach(g => bar.appendChild(g));
+    wrap.appendChild(bar);
+    insertAfterNote(wrap);
+
+    refreshGlobalMoveSelects();
+  }
+
+  function refreshGlobalMoveSelects() {
+    const list = getMoveList(); // [{id,name}]
+    for (let i = 0; i < 6; i++) {
+      const sel = byId(`tppc-fav-move-select-${i}`);
+      if (!sel) continue;
+      const fav = getMoveFavs()[i];
+      sel.innerHTML = '';
+      const ph = document.createElement('option');
+      ph.value = '';
+      ph.textContent = list.length ? '— choose move —' : '— open any move popup to load —';
+      sel.appendChild(ph);
+      for (const m of list) {
+        const opt = document.createElement('option');
+        opt.value = String(m.id);
+        opt.textContent = m.name;
+        sel.appendChild(opt);
+      }
+      if (fav.id && Array.from(sel.options).some(o => String(o.value) === String(fav.id))) {
+        sel.value = String(fav.id);
+      }
+    }
+  }
+
+  // ---------------- Per-slot UI: ITEMS (bar under the name) ----------------
+  const itemBarInjected = (li) => !!li.querySelector('.tppc-quickitem-bar');
+
+  function findSlotHeader(li) {
+    return li.querySelector(':scope > .h[id^="Slot"]') ||
+           li.querySelector(':scope > .h') ||
+           li.querySelector('.h[id^="Slot"]') ||
+           li.querySelector('.h');
+  }
+
+  function moveBarAfterHeader(barEl) {
+    if (!(barEl instanceof HTMLElement)) return;
+    const li = barEl.closest('li');
+    if (!li) return;
+    const header = findSlotHeader(li);
+    if (header && header.nextSibling !== barEl) {
+      header.insertAdjacentElement('afterend', barEl);
+    } else if (!header && li.firstChild !== barEl) {
+      li.insertBefore(barEl, li.firstChild);
+    }
+  }
+
+  function injectItemBarForSlot(slot) {
+    if (itemBarInjected(slot.li)) return;
+
+    const bar = document.createElement('div');
+    bar.className = 'tppc-quickitem-bar';
+    Object.assign(bar.style, {
+      display: 'flex',
+      flexWrap: 'wrap',
+      gap: '8px',
+      margin: '6px 0 8px 0',
+      width: '100%',
+      justifyContent: 'center',
+      textAlign: 'center'
+    });
+
+    for (let i = 0; i < 5; i++) {
+      const btn = makeBtn('', `tppc-item-fav-btn tppc-item-fav-btn-${i}`, () => {
+        const fav = getItemFavs()[i];
+        if (!fav) return alert(`Set Favorite Item ${i + 1} first in the box above.`);
+        openItemPopupAndPreselect(slot.itemInput, [lc(fav)]);
+      });
+      btn.dataset.index = String(i);
+      Object.assign(btn.style, { whiteSpace: 'normal', lineHeight: '1.2' });
+      bar.appendChild(btn);
+    }
+
+    slot.li.appendChild(bar);
+    moveBarAfterHeader(bar); // ensure name is above the bar
+    updateItemFavButtonsIn(bar);
+  }
+
+  function updateItemFavButtonsIn(container) {
+    const favs = getItemFavs();
+    container.querySelectorAll('.tppc-item-fav-btn').forEach(btn => {
+      const idx = Number(btn.dataset.index || '0');
+      const name = favs[idx] || '';
+      btn.textContent = name ? name : `Set Fav ${idx + 1}`;
+      btn.title = name || 'Set in favorites above';
+      btn.disabled = !name;
+    });
+  }
+  function refreshAllItemFavButtons() {
+    document.querySelectorAll('.tppc-quickitem-bar').forEach(updateItemFavButtonsIn);
+  }
+
+  // ---------------- Item popup helpers ----------------
+  async function openItemPopupAndPreselect(itemInput, fragments) {
+    itemInput.click();
+    let selectEl = null;
+    for (let i = 0; i < 60; i++) {
+      selectEl = byId('ItemA');
+      if (selectEl) break;
+      await sleep(50);
+    }
+    if (!selectEl) return;
+
+    captureItemsFromSelect(selectEl);
+
+    const opts = Array.from(selectEl.options);
+    const matches = (txt) => fragments.some(f => lc(txt).includes(lc(f)));
+
+    let choice = opts.find(o => !o.disabled && matches(o.textContent || o.innerText));
+    if (!choice) choice = opts.find(o => matches(o.textContent || o.innerText));
+    if (!choice) return;
+
+    selectEl.value = choice.value;
+    selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+
+    if (AUTO_CLICK_SET_ITEM) {
+      for (let i = 0; i < 10; i++) {
+        const setBtn =
+          byId('ItemA')?.closest('div')?.querySelector('input[type="button"][value="Set Item!"], button[value="Set Item!"], input.submit[value="Set Item!"]')
+          || document.querySelector('input[type="button"][value="Set Item!"]');
+        if (setBtn) { setBtn.click(); break; }
+        await sleep(50);
+      }
+    }
+  }
+
+  // ---------------- Moves: popup augmentation (Favorites row) ----------------
+  function labelForMoveFav(idx) {
+    const fav = getMoveFavs()[idx];
+    return fav.name ? fav.name : `Set Fav ${idx + 1}`;
+  }
+  function updateMovePopupButtonLabels(root) {
+    root.querySelectorAll('.tppc-move-popup-favs button[data-index]').forEach(btn => {
+      const idx = Number(btn.dataset.index || '0');
+      const fav = getMoveFavs()[idx];
+      const has = !!(fav.id || fav.name);
+      btn.textContent = labelForMoveFav(idx);
+      btn.title = has ? fav.name : 'Set in favorites above';
+      btn.disabled = !has;
+      Object.assign(btn.style, { whiteSpace: 'normal', lineHeight: '1.2', maxWidth: '220px' });
+    });
+  }
+
+  function ensureMovePopupFavButtons(selectEl /*#MoveA*/) {
+    const popupRoot = selectEl.closest('#cBox') || selectEl.parentElement;
+    if (!popupRoot) return;
+
+    let row = popupRoot.querySelector('.tppc-move-popup-favs');
+    if (!row) {
+      row = document.createElement('div');
+      row.className = 'tppc-move-popup-favs';
+      Object.assign(row.style, {
+        display: 'flex',
+        justifyContent: 'center',
+        gap: '8px',
+        marginTop: '8px',
+        flexWrap: 'wrap'
+      });
+
+      const label = document.createElement('span');
+      label.textContent = 'Favorites:';
+      Object.assign(label.style, { alignSelf: 'center', fontSize: '12px' });
+      row.appendChild(label);
+
+      for (let i = 0; i < 6; i++) {
+        const btn = makeBtn('…', `tppc-move-fav-choose-${i}`, async (evt) => {
+          const idx = Number(evt.currentTarget.dataset.index || '0');
+          const fav = getMoveFavs()[idx];
+          if (!fav.id && !fav.name) return alert(`Set Favorite Move ${idx + 1} first in the box above.`);
+
+          // sync list from current popup
+          captureMovesFromSelect(selectEl);
+
+          // prefer id; fallback to exact-name match
+          let targetVal = '';
+          if (fav.id) {
+            const opt = Array.from(selectEl.options).find(o => String(o.value) === String(fav.id));
+            if (opt) targetVal = String(fav.id);
+          }
+          if (!targetVal && fav.name) {
+            const opt2 = Array.from(selectEl.options)
+              .find(o => (o.textContent || o.innerText).trim().toLowerCase() === fav.name.toLowerCase());
+            if (opt2) targetVal = String(opt2.value);
+          }
+          if (!targetVal) return;
+
+          selectEl.value = targetVal;
+          selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+
+          if (AUTO_CLICK_SET_MOVE) {
+            for (let j = 0; j < 10; j++) {
+              const setBtn =
+                selectEl.closest('#cBox')?.querySelector('input[type="button"][value="Set Move!"], button[value="Set Move!"], input.submit[value="Set Move!"]')
+                || document.querySelector('input[type="button"][value="Set Move!"]');
+              if (setBtn) { setBtn.click(); break; }
+              await sleep(50);
+            }
+          }
+        });
+        btn.dataset.index = String(i);
+        Object.assign(btn.style, { padding: '3px 8px' });
+        row.appendChild(btn);
+      }
+
+      const p = selectEl.closest('p') || selectEl.parentElement;
+      if (p && p.nextSibling) {
+        p.parentNode.insertBefore(row, p.nextSibling);
+      } else if (p) {
+        p.parentNode.appendChild(row);
+      } else {
+        popupRoot.appendChild(row);
+      }
+    }
+
+    updateMovePopupButtonLabels(popupRoot);
+  }
+
+  // ---------------- Compact UI (one-line) ----------------
+  function injectCompactStyle() {
+    const ID = 'tppc-compact-ui';
+    if (document.getElementById(ID)) return;
+
+    const css = `
+    .tppc-global-quickitems-wrap, .tppc-global-quickmoves-wrap { margin: 6px 0 !important; }
+    .tppc-global-quickitems, .tppc-global-quickmoves {
+      display: inline-flex !important; align-items: center !important; gap: 4px !important;
+      padding: 4px 6px !important; border-radius: 4px !important; border-width: 1px !important;
+      font-size: 11px !important; flex-wrap: nowrap !important; white-space: nowrap !important; overflow: hidden !important;
+    }
+    .tppc-global-quickitems > span:first-child, .tppc-global-quickmoves > span:first-child { margin-right: 4px !important; }
+    .tppc-global-quickitems > div, .tppc-global-quickmoves > div { display: inline-flex !important; align-items: center !important; gap: 4px !important; }
+    .tppc-global-quickitems > div > span, .tppc-global-quickmoves > div > span { font-size: 11px !important; }
+    #tppc-fav-item-select-0, #tppc-fav-item-select-1, #tppc-fav-item-select-2, #tppc-fav-item-select-3, #tppc-fav-item-select-4 {
+      max-width: 140px !important; font-size: 11px !important; padding: 1px 2px !important;
+    }
+    #tppc-fav-move-select-0, #tppc-fav-move-select-1, #tppc-fav-move-select-2, #tppc-fav-move-select-3, #tppc-fav-move-select-4, #tppc-fav-move-select-5 {
+      max-width: 160px !important; font-size: 11px !important; padding: 1px 2px !important;
+    }
+    .tppc-global-quickitems button, .tppc-global-quickmoves button,
+    .tppc-quickitem-bar .tppc-item-fav-btn, .tppc-move-popup-favs button {
+      font-size: 11px !important; padding: 2px 6px !important; border-radius: 4px !important;
+    }
+    .tppc-quickitem-bar {
+      gap: 4px !important; margin: 4px 0 6px 0 !important;
+      flex-wrap: nowrap !important; white-space: nowrap !important; overflow-x: auto !important;
+    }
+    .tppc-quickitem-bar .tppc-item-fav-btn {
+      max-width: 120px !important; white-space: nowrap !important; overflow: hidden !important; text-overflow: ellipsis !important;
+    }
+    .tppc-move-popup-favs { gap: 4px !important; flex-wrap: nowrap !important; white-space: nowrap !important; overflow-x: auto !important; }
+    .tppc-move-popup-favs span { font-size: 11px !important; }
+    `;
+    const style = document.createElement('style');
+    style.id = ID;
+    style.textContent = css;
+    document.documentElement.appendChild(style);
+  }
+
+  // ---------------- Observers ----------------
+  let lastItemSelectSeen = null;
+  let lastMoveSelectSeen = null;
+
+  const popupObserver = new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      for (const node of m.addedNodes) {
+        if (!(node instanceof HTMLElement)) continue;
+
+        // Items (#ItemA)
+        const itemSel = node.id === 'ItemA' ? node : node.querySelector?.('#ItemA');
+        if (itemSel && itemSel !== lastItemSelectSeen) {
+          lastItemSelectSeen = itemSel;
+          captureItemsFromSelect(itemSel);
+        }
+
+        // Moves (#MoveA)
+        const moveSel = node.id === 'MoveA' ? node : node.querySelector?.('#MoveA');
+        if (moveSel && moveSel !== lastMoveSelectSeen) {
+          lastMoveSelectSeen = moveSel;
+          captureMovesFromSelect(moveSel);
+          ensureMovePopupFavButtons(moveSel);
+        }
+      }
+    }
+  });
+
+  function checkExistingPopupsOnce() {
+    const itemSel = byId('ItemA');
+    if (itemSel) {
+      lastItemSelectSeen = itemSel;
+      captureItemsFromSelect(itemSel);
+    }
+    const moveSel = byId('MoveA');
+    if (moveSel) {
+      lastMoveSelectSeen = moveSel;
+      captureMovesFromSelect(moveSel);
+      ensureMovePopupFavButtons(moveSel);
+    }
+  }
+
+  // ---------------- Init ----------------
+  function refreshMovePopupFavButtons() {
+    const moveSel = byId('MoveA');
+    if (!moveSel) return;
+    ensureMovePopupFavButtons(moveSel);
+  }
+
+  function init() {
+    if (COMPACT_UI_DEFAULT) injectCompactStyle();
+
+    injectGlobalItemsPicker();
+    injectGlobalMovesPicker();
+
+    popupObserver.observe(document.body, { childList: true, subtree: true });
+    checkExistingPopupsOnce();
+
+    rosterItemInputs().forEach(injectItemBarForSlot);
+
+    let throttle = false;
+    const uiObserver = new MutationObserver(() => {
+      if (throttle) return;
+      throttle = true;
+      requestAnimationFrame(() => {
+        rosterItemInputs().forEach((slot) => {
+          if (!itemBarInjected(slot.li)) injectItemBarForSlot(slot);
+        });
+        document.querySelectorAll('.tppc-quickitem-bar').forEach(moveBarAfterHeader);
+
+        refreshAllItemFavButtons();
+        refreshMovePopupFavButtons();
+        throttle = false;
+      });
+    });
+    uiObserver.observe(document.body, { childList: true, subtree: true });
+
+    refreshGlobalItemSelects();
+    refreshGlobalMoveSelects();
+    refreshAllItemFavButtons();
+  }
+
+  init();
+  }
+  /* =====================================================================
+   * ROUTER — run the right modules for the current page
+   * ===================================================================== */
+
+  // Site-wide modules (run on every page)
+  try { moduleReturnToMap(); } catch (e) { console.error('[TPPC] Return-to-Map error', e); }
+  try { modulePtnlOverlay(); } catch (e) { console.error('[TPPC] PTNL overlay error', e); }
+
+  // Page-specific modules
+  if (onPath(/\/battle\.php$/i)) {
+    try { moduleBattleBadge(); } catch (e) { console.error('[TPPC] Battle badge error', e); }
+  }
+  if (onPath(/\/sell\.php$/i)) {
+    try { moduleSellSort(); } catch (e) { console.error('[TPPC] Sell sort error', e); }
+    try { moduleCheckboxEnhancer(); } catch (e) { console.error('[TPPC] Checkbox enhancer error', e); }
+  }
+  if (onPath(/\/stats\.php$/i)) {
+    try { moduleQuickBattle(); } catch (e) { console.error('[TPPC] Quick battle error', e); }
+  }
+  if (onPath(/\/configure_roster\.php$/i)) {
+    try { moduleItems(); } catch (e) { console.error('[TPPC] Items error', e); }
+    try { moduleRosterItemsMoves(); } catch (e) { console.error('[TPPC] Roster items/moves error', e); }
+  }
+  if (onPath(/\/login\.php$/i)) {
+    try { moduleLoginFavorites(); } catch (e) { console.error('[TPPC] Login favorites error', e); }
+  }
+  if (onPath(/\/create_trade\.php$/i)) {
+    try { moduleTradeFavorites(); } catch (e) { console.error('[TPPC] Trade favorites error', e); }
+    try { moduleTradeSearch(); } catch (e) { console.error('[TPPC] Trade search error', e); }
+  }
+  if (onPath(/\/profile\.php$/i)) {
+    try { moduleProfileSearch(); } catch (e) { console.error('[TPPC] Profile search error', e); }
+  }
+  if (onPath(/\/trade_interest\.php$/i)) {
+    try { moduleTradeInterest(); } catch (e) { console.error('[TPPC] Trade interest error', e); }
+  }
+  if (onPath(/\/rarity\.html$/i)) {
+    try { moduleRaritySearch(); } catch (e) { console.error('[TPPC] Rarity search error', e); }
+  }
+  if (onPath(/\/change_roster\.php$/i)) {
+    try { modulePresets(); } catch (e) { console.error('[TPPC] Roster presets error', e); }
+  }
+})();
