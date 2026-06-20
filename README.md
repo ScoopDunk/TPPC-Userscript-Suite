@@ -1,4 +1,4 @@
-This is a simple userscript that introduces quality of life features to the TPPCRPG.NET
+This is a simple userscript that introduces quality of life features to TPPCRPG.NET
 
 Features:
 - Percentage to your next level displayed on exp bar
